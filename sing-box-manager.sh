@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.1 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.4 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -22,11 +22,13 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.1
+sing-box-manager v2.0.4
   install [domain email] [version]    (fresh VPS only)
-  status | start | stop | restart | logs | client
+  status | start | stop | restart | logs
+  client [info|full|outbounds|refresh]  (full profile targets client core 1.14+)
   update [version] | rollback [version] | versions
-  password <trojan|hysteria2|anytls>  (generate new random password)
+  password <trojan|hysteria2|anytls> [--prompt|--random|PASSWORD]
+    Default: random; --prompt: hidden input (blank=random).
   port <protocol> <port> | protocol <protocol> <on|off>
   panel info|refresh|password|start|stop
   subscription on|off|rotate|info
@@ -181,7 +183,7 @@ def validate(s):
  for p in [*s['ports'].values(),s['panel_port']]: assert type(p)==int and 1<=p<=65535 and p!=80
  tcp=[s['ports'][p] for p in s['enabled'] if p!='hysteria2']+([s['panel_port']] if s['panel'] else [])
  assert len(tcp)==len(set(tcp)), 'TCP port collision'
- assert set(s['passwords'])==set(P) and all(re.fullmatch(r'[0-9a-f]{48}',x) for x in s['passwords'].values())
+ assert set(s['passwords'])==set(P) and all(isinstance(x,str) and re.fullmatch(r'[!-~]{8,128}',x) for x in s['passwords'].values()), 'Password must be 8-128 printable ASCII characters without spaces'
 def config(s):
  validate(s); h=s['domain']; tls={'enabled':True,'certificate_path':f'/etc/letsencrypt/live/{h}/fullchain.pem','key_path':f'/etc/letsencrypt/live/{h}/privkey.pem'}
  ins=[]
@@ -191,6 +193,48 @@ def config(s):
   if p=='hysteria2': i['ignore_client_bandwidth']=True
   ins.append(i)
  return {'log':{'level':'warn','timestamp':True},'inbounds':ins,'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}}
+def full_client(s,entries):
+ # Client target: sing-box 1.14+; omit stack to use the core default (new sing-tun in 1.15+).
+ # Keep proxy bootstrap independent from the proxy itself. No plaintext DNS fallback.
+ nodes=[dict(o,tag=names[o['type']],domain_resolver={'server':'domestic-doh','strategy':'ipv4_only'}) for name,o,uri in entries]
+ tags=[x['tag'] for x in nodes]
+ assert tags and len(set(tags))==len(tags)
+ def rs(tag,repo,filename):
+  return {'type':'remote','tag':tag,'format':'binary','url':f'https://raw.githubusercontent.com/SagerNet/{repo}/rule-set/{filename}.srs','http_client':'rule-download','update_interval':'24h'}
+ def route_match(out,**kw): return dict(kw,action='route',outbound=out)
+ def dns_match(server,**kw): return dict(kw,action='route',server=server)
+ return {
+  'log':{'level':'warn','timestamp':True},
+  'http_clients':[{'tag':'rule-download','detour':'Proxy'}],
+  'dns':{
+   'servers':[
+    {'type':'https','tag':'domestic-doh','server':'223.5.5.5','server_port':443,'path':'/dns-query','tls':{'enabled':True,'server_name':'dns.alidns.com'}},
+    {'type':'https','tag':'remote-doh','server':'1.1.1.1','server_port':443,'path':'/dns-query','tls':{'enabled':True,'server_name':'cloudflare-dns.com'},'detour':'Proxy'}],
+   'rules':[{'rule_set':'ads','action':'reject'},
+    dns_match('domestic-doh',domain=[s['domain']]),
+    dns_match('domestic-doh',domain_suffix=['.cn']),
+    dns_match('domestic-doh',rule_set='cn-domain')],
+   'final':'remote-doh','reverse_mapping':True},
+  'inbounds':[{'type':'tun','tag':'tun-in','address':['172.19.0.1/30','fdfe:dcba:9876::1/126'],'mtu':1400,'auto_route':True,'strict_route':True,'dns_mode':'hijack'}],
+  'outbounds':[
+   {'type':'selector','tag':'Proxy','outbounds':['Auto',*tags],'default':'Auto','interrupt_exist_connections':True},
+   {'type':'urltest','tag':'Auto','outbounds':tags,'url':'https://www.gstatic.com/generate_204','interval':'3m','tolerance':100,'interrupt_exist_connections':False},
+   *nodes,{'type':'direct','tag':'direct-cn','domain_resolver':{'server':'domestic-doh'}},
+   {'type':'direct','tag':'direct','domain_resolver':{'server':'remote-doh'}}],
+  'route':{'auto_detect_interface':True,'default_domain_resolver':'remote-doh','default_http_client':'rule-download',
+   'rules':[{'action':'sniff'}, {'port':53,'action':'hijack-dns'}, {'protocol':'dns','action':'hijack-dns'},
+    {'rule_set':'ads','action':'reject'},
+    route_match('direct',ip_is_private=True),
+    route_match('direct-cn',domain_suffix=['.cn']),
+    route_match('direct-cn',rule_set='cn-domain'),
+    route_match('Proxy',rule_set='foreign-domain'),
+    {'action':'resolve','server':'remote-doh'},
+    route_match('direct',rule_set='cn-ip')],
+   'rule_set':[rs('ads','sing-geosite','geosite-category-ads-all'),rs('cn-domain','sing-geosite','geosite-cn'),rs('foreign-domain','sing-geosite','geosite-geolocation-!cn'),rs('cn-ip','sing-geoip','geoip-cn')],
+   'final':'Proxy'},
+  'experimental':{'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']}}
+ }
+
 if cmd=='init':
  h,email,t,hy,a,p,enabled,panel=args
  s={'domain':h,'email':email,'ports':dict(zip(P,map(int,(t,hy,a)))),'panel_port':int(p),'enabled':enabled.split(','),'panel':panel=='1','passwords':{x:secrets.token_hex(24) for x in P}}
@@ -198,7 +242,9 @@ if cmd=='init':
 elif cmd=='candidate':
  action,p,value=args; s=read(S); assert p in P
  if action=='port': s['ports'][p]=int(value)
- elif action=='password': s['passwords'][p]=secrets.token_hex(24)
+ elif action=='password':
+  assert value in ('random','custom')
+  s['passwords'][p]=os.fdopen(3).read().removesuffix('\n') if value=='custom' else secrets.token_hex(24)
  elif action=='protocol':
   assert value in ('on','off'); s['enabled']=[x for x in P if (x==p and value=='on') or (x!=p and x in s['enabled'])]
  else: raise ValueError(action)
@@ -220,7 +266,8 @@ elif cmd=='refresh':
   uri=f'{p}://{quote(password,safe="")}@{h}:{port}{path}?{urlencode(q)}#{quote(name)}'
   entries.append((name,o,uri))
  out={'outbounds':[e[1] for e in entries]}; links='\n'.join(e[2] for e in entries)+'\n'
- put(D/'outbounds.json',out); put(D/'links.txt',links)
+ full=full_client(s,entries)
+ put(D/'outbounds.json',out); put(D/'links.txt',links); put(D/'client.json',full)
  if not s['panel']: sys.exit(0)
  gid=grp.getgrnam(args[0]).gr_gid; e=html.escape; cards=[]
  for n,(name,o,uri) in enumerate(entries):
@@ -230,10 +277,10 @@ elif cmd=='refresh':
   cards.append(f'''<article><h2>{e(name)}</h2><img class="qr" src="{img}" alt="节点二维码"><p>{'UDP' if o['type']=='hysteria2' else 'TCP'} · {o['server_port']} · TLS 验证开启</p><p>服务器 / SNI：{e(h)}</p><label>密码<input id="p{n}" type="password" readonly value="{e(o['password'],quote=True)}"></label><button data-toggle="p{n}">显示/隐藏</button><button data-copy="p{n}">复制密码</button><label>节点链接<textarea id="u{n}" readonly rows="4">{e(uri)}</textarea></label><button data-copy="u{n}">复制链接</button> <a href="{e(uri,quote=True)}">打开客户端</a></article>''')
  token=(D/'subscription.token').read_text().strip() if (D/'subscription.token').exists() else ''
  sub=f'<p>订阅地址（相当于密码，请勿分享）</p><textarea id="sub" readonly>https://{e(h)}:{s["panel_port"]}/sub/{e(token)}</textarea><button data-copy="sub">复制订阅</button>' if token else ''
- page='''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box 配置</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head><body><main><h1>sing-box 客户端配置</h1><p>使用 Shadowrocket 扫码或手动导入。请勿分享二维码或链接。</p><a href="/outbounds.json" download>下载 sing-box outbounds.json（片段）</a>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
+ page='''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box 配置</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head><body><main><h1>sing-box 客户端配置</h1><p>使用 Shadowrocket 扫码或手动导入。请勿分享二维码或链接。</p><div class="downloads"><h2>sing-box 完整客户端配置</h2><p>面向 SFM / SFI / SFA（目标内核 1.14+，兼顾 1.15+ 新版配置；不使用已弃用字段）。包含 TUN、国内外自动分流、自动测速、手动选择协议、加密 DNS、广告过滤和局域网直连；请下载后导入本地配置。</p><p><a href="/client.json" download>下载完整 client.json（推荐）</a></p><p><a href="/outbounds.json" download>下载 outbounds.json（仅节点片段）</a></p><p>国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析。规则定期更新，首次启动需要下载规则。完整配置含密码，请勿分享。</p></div>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
  css='''*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182438;font:15px/1.6 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:24px}article{background:white;border:1px solid #dce2e9;border-radius:12px;padding:18px;min-width:0}h2{font-size:20px;overflow-wrap:anywhere}.qr{display:block;width:208px;max-width:100%;margin:auto}input,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;overflow-wrap:anywhere}button{padding:7px 10px;margin:5px 5px 8px 0;background:#245579;color:white;border:0;border-radius:5px;cursor:pointer}a{color:#245579}footer{margin-top:24px;color:#65758a}'''
  js='''document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.copy||b.dataset.toggle;if(!id)return;const el=document.getElementById(id);if(b.dataset.toggle){el.type=el.type==='password'?'text':'password';return}try{await navigator.clipboard.writeText(el.value);document.getElementById('status').textContent='已复制'}catch{document.getElementById('status').textContent='请手动复制'}});'''
- for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out)]: put(W/name,data,0o640,gid)
+ for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out),('client.json',full)]: put(W/name,data,0o640,gid)
  # This file stays outside web root, and is readable only by the nginx group.
  if token: put(W.parent/'sing-box-manager-subscription',base64.b64encode(links.encode()).decode()+'\n',0o640,gid)
 else: raise ValueError(cmd)
@@ -316,7 +363,7 @@ WantedBy=multi-user.target
 EOF
  firewall "$p/tcp"
  systemctl daemon-reload; systemctl enable --now "$PANEL"; wait_active "$PANEL" || fail 'Panel did not start.'
- for path in / /outbounds.json; do
+ for path in / /outbounds.json /client.json; do
   code=$(curl -sS --max-time 10 --resolve "$h:$p:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$h:$p$path")
   [[ $code == 401 ]] || fail "Panel authentication check failed ($path: $code)."
  done
@@ -479,10 +526,30 @@ apply_candidate(){
  fail 'Change rolled back. Inspect logs.'
 }
 change(){
- managed; local action=$1 p=${2:-} v=${3:-}
+ managed; local action=$1 p=${2:-} v=${3:-} confirm
  [[ $p == trojan || $p == hysteria2 || $p == anytls ]] || fail 'Invalid protocol.'
  if [[ $action == port ]]; then port_ok "$v" || fail 'Invalid port.'; fi
- runhelper candidate "$action" "$p" "$v"; apply_candidate
+ if [[ $action == password ]]; then
+  (( $# <= 3 )) || fail 'Usage: password PROTOCOL [--prompt|--random|PASSWORD]'
+  if [[ $v == --prompt ]]; then
+   read -rsp 'New password (blank=random): ' v || fail 'Cannot read password.'; echo >&2
+   if [[ -n $v ]]; then
+    read -rsp 'Confirm password: ' confirm || fail 'Cannot read confirmation.'; echo >&2
+    [[ $v == "$confirm" ]] || fail 'Passwords do not match.'
+   fi
+   if [[ -z $v ]]; then
+    runhelper candidate "$action" "$p" random; apply_candidate; return
+   fi
+  elif [[ -z $v || $v == --random ]]; then
+   runhelper candidate "$action" "$p" random; apply_candidate; return
+  fi
+  [[ $v =~ ^[!-~]{8,128}$ ]] || fail 'Password must be 8-128 printable ASCII characters without spaces.'
+  runhelper candidate "$action" "$p" custom 3<<<"$v"
+  unset v confirm
+ else
+  runhelper candidate "$action" "$p" "$v"
+ fi
+ apply_candidate
 }
 version_change(){
  managed; local old v; old=$(basename "$(readlink "$BIN/current")")
@@ -570,7 +637,7 @@ uninstall(){
 }
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.1 ===
+=== sing-box Manager v2.0.4 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -588,7 +655,7 @@ EOF
  case $n in
  1) install_all;; 2) status;; 3) dispatch start;; 4) dispatch stop;; 5) dispatch restart;; 6) dispatch logs;; 7) dispatch client;;
  8) read -rp 'Version (blank=latest): ' v; dispatch update "${v:-latest}";; 9) read -rp 'Version (blank=previous): ' v; dispatch rollback "$v";;
- 10) read -rp 'Protocol (trojan/hysteria2/anytls): ' p; change password "$p";;
+ 10) read -rp 'Protocol (trojan/hysteria2/anytls): ' p; change password "$p" --prompt;;
  11) read -rp 'Protocol: ' p; read -rp 'New port: ' v; change port "$p" "$v";;
  12) read -rp 'Protocol: ' p; read -rp 'on/off: ' v; change protocol "$p" "$v";;
  13) panel_cmd info;; 14) panel_cmd refresh;; 15) panel_cmd password;;
@@ -605,7 +672,13 @@ dispatch(){
   menu) menu;; install) install_all "$@";; status) status;; doctor) doctor;;
   start|stop|restart) managed; systemctl "$cmd" "$UNIT";;
   logs) managed; journalctl -u "$UNIT" -f;;
-  client) managed; cat "$D/links.txt"; printf '\nJSON: %s/outbounds.json\n' "$D";;
+  client) managed; case ${1:-info} in
+    info) cat "$D/links.txt"; printf '\nOutbounds: %s/outbounds.json\nFull profile (client core 1.14+): %s/client.json\n' "$D" "$D"; [[ -s $D/client.json ]] || echo 'Run sing-box-manager client refresh to generate the full profile.';;
+    full) [[ -s $D/client.json ]] || fail 'Run client refresh first.'; cat "$D/client.json";;
+    outbounds) cat "$D/outbounds.json";;
+    refresh) refresh; log 'Client files refreshed (proxy not restarted).';;
+    *) fail 'client [info|full|outbounds|refresh]';;
+   esac;;
   update) managed; local v; v=$(fetch_version "${1:-latest}") || fail 'Download failed.'; version_change "$v";;
   rollback) managed; local v=${1:-}; if [[ -z $v && -f $D/previous-version ]]; then v=$(cat "$D/previous-version"); fi; version_change "${v#v}";;
   versions) managed; ls -1 "$BIN/versions"; echo "Current: $(readlink "$BIN/current")";;
