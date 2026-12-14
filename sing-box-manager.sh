@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.1 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -22,7 +22,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0
+sing-box-manager v2.0.1
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs | client
   update [version] | rollback [version] | versions
@@ -336,8 +336,38 @@ congestion(){
  printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = %s\n' "$algo" > "$SYS"
  sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
 }
+# Allow a downloaded manager to run directly from its intended installation path.
+# Retain conflict protection for foreign binaries, units and managed data.
+preflight_install(){
+ local src=${BASH_SOURCE[0]} p found=0
+ [[ -f $src ]] || fail 'Save the manager as a regular file before installation (curl -o); do not use process substitution or a pipe.'
+ if command -v sing-box >/dev/null 2>&1; then
+  warn "Conflict: sing-box executable: $(command -v sing-box)"; found=1
+ fi
+ if systemctl cat sing-box.service >/dev/null 2>&1; then
+  warn 'Conflict: existing sing-box.service'; found=1
+ fi
+ for p in /etc/sing-box-oneclick /etc/sing-box/config.json "$D" "$BIN" "$N" "$WEB" "$SYS" "$HOOK" /var/www/sing-box-manager-subscription; do
+  if [[ -e $p || -L $p ]]; then warn "Conflict: $p"; found=1; fi
+ done
+ if [[ -e $SELF || -L $SELF ]]; then
+  if [[ ! -f $SELF || -L $SELF || ! $src -ef $SELF ]]; then
+   warn "Conflict: $SELF exists and is not the regular manager file being executed"; found=1
+  fi
+ fi
+ (( found == 0 )) || fail 'Existing sing-box or conflicting managed paths. No automatic migration. See conflict details above.'
+}
+install_manager_self(){
+ local src=${BASH_SOURCE[0]}
+ if [[ -f $SELF && ! -L $SELF && $src -ef $SELF ]]; then
+  chmod 0755 "$SELF"
+ else
+  install -m 0755 "$(readlink -f "$src")" "$SELF"
+ fi
+}
 install_all(){
  if [[ -f $D/managed ]]; then fail 'Managed or partial installation exists. Use status/doctor, or uninstall before reinstalling.'; fi
+ preflight_install
  local h=${1:-} email=${2:-} version=${3:-latest} p rule
  [[ -n $h ]] || read -rp 'DNS domain: ' h; h=${h,,}
  [[ -n $email ]] || read -rp 'ACME email: ' email
@@ -345,8 +375,6 @@ install_all(){
  [[ $email =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail 'Invalid email.'
  [[ ${ENABLE_PANEL:-1} =~ ^[01]$ ]] || fail 'ENABLE_PANEL must be 0 or 1.'
  for p in "${TROJAN_PORT:-443}" "${HY2_PORT:-443}" "${ANYTLS_PORT:-8443}" "${PANEL_PORT:-9443}"; do port_ok "$p" || fail 'Invalid port.'; done
- # Refuse foreign deployments and existing managed paths. Do not silently migrate legacy scripts.
- if command -v sing-box >/dev/null || systemctl cat sing-box.service >/dev/null 2>&1 || [[ -e /etc/sing-box-oneclick || -e /etc/sing-box/config.json || -e $D || -e $BIN || -e $N || -e $WEB || -e $SYS || -e $HOOK || -e $SELF || -e /var/www/sing-box-manager-subscription ]]; then fail 'Existing sing-box or conflicting managed paths. No automatic migration.'; fi
  for p in "$UNIT" "$PANEL" "$TIMER" sing-box-manager-renew.service; do [[ ! -e /etc/systemd/system/$p ]] || fail "Existing unit: $p"; done
  if [[ ${ENABLE_PANEL:-1} == 1 ]] && { command -v nginx >/dev/null || [[ -d /etc/nginx ]]; }; then
   [[ ${REUSE_NGINX:-0} == 1 ]] || fail 'Existing Nginx detected. Use ENABLE_PANEL=0, a fresh VPS, or REUSE_NGINX=1 for an inactive package.'
@@ -363,7 +391,7 @@ install_all(){
  install -d -m 0700 "$D"; touch "$D/managed"; mv "$tmp/state.json" "$S"; mv "$tmp/config.json" "$C"; rmdir "$tmp"
  # Mark ownership before any installed services, so uninstall can clean a partial installation.
  install -d -m 0755 "$BIN/versions"
- install -m 0755 "$(readlink -f "${BASH_SOURCE[0]}")" "$SELF"
+ install_manager_self
  if [[ $(state panel) == True ]]; then panel_deps; fi
  free_port t 80
  firewall 80/tcp
@@ -542,7 +570,7 @@ uninstall(){
 }
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0 ===
+=== sing-box Manager v2.0.1 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs

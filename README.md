@@ -2,7 +2,7 @@
 
 面向轻量 VPS 的 sing-box 一键安装与运维管理脚本，支持多种 Linux 发行版，集成 Trojan、Hysteria2（HY2）、AnyTLS、TLS 自动续期、TCP BBR 网络优化，以及带密码保护的 HTTPS 客户端配置面板。
 
-![Version](https://img.shields.io/badge/version-2.0-blue)
+![Version](https://img.shields.io/badge/version-2.0.1-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)
 ![Architecture](https://img.shields.io/badge/arch-amd64%20%7C%20arm64-blue)
 ![Deployment](https://img.shields.io/badge/deployment-systemd-green)
@@ -51,31 +51,44 @@
 
 ### 2. 获取并执行脚本
 
-从本仓库下载 [`sing-box-manager.sh`](./sing-box-manager.sh)，上传到 VPS。在脚本所在目录执行：
+在 VPS 上以 root 用户身份执行（非 root 用户可先执行 `sudo -i`）。直接从 [GitHub 仓库](https://github.com/memetea/sing-box-manager) 下载管理脚本，无需手动上传，也无需安装 Git：
 
 ```bash
-sudo bash sing-box-manager.sh install
+curl -fsSL \
+  https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh \
+  -o /usr/local/sbin/sing-box-manager \
+  && chmod 755 /usr/local/sbin/sing-box-manager
 ```
+
+脚本将永久保存在 `/usr/local/sbin/sing-box-manager`。请先审阅下载的脚本，再执行安装：
+
+```bash
+sing-box-manager install
+```
+
+也可以直接运行 `sing-box-manager`，在交互菜单中选择 Install。
 
 安装程序会提示输入域名和 ACME 联系邮箱。也可以直接传入参数：
 
 ```bash
-sudo bash sing-box-manager.sh install proxy.example.com admin@example.com
+sing-box-manager install proxy.example.com admin@example.com
 ```
+
+> 此安装方式需要 v2.0.1 或更新版本。v2.0 会将已保存到目标位置的管理脚本误判为冲突部署。上述下载命令适用于首次安装；已有部署请先备份管理脚本，不要重新执行 install。`main` 分支内容可能变化，生产环境建议使用已审核的固定提交版本。
 
 默认安装三个协议及 HTTPS 面板，自动生成独立密码、申请证书、配置服务和尝试开启 BBR。
 
 如需指定 sing-box 版本，可在邮箱之后添加版本号（必须是实际存在的稳定版，且不低于 1.12.0）：
 
 ```bash
-sudo bash sing-box-manager.sh install proxy.example.com admin@example.com 1.12.0
+sudo sing-box-manager install proxy.example.com admin@example.com 1.12.0
 ```
 
 上面的版本号仅用于演示参数格式，新部署建议使用当前稳定版而不是刻意安装旧版本。
 
 ### 3. 开始管理
 
-安装完成后，管理脚本会被安装至 `/usr/local/sbin/sing-box-manager`，之后可以在任意目录执行：
+安装完成后，可在任意目录执行以下命令打开管理菜单：
 
 ```bash
 sudo sing-box-manager
@@ -109,21 +122,21 @@ Trojan 与 Hysteria2 使用不同的传输层协议，可以共用同一端口�
 ```bash
 sudo env TROJAN_PORT=443 HY2_PORT=443 ANYTLS_PORT=10443 \
   PANEL_PORT=9443 \
-  bash sing-box-manager.sh install proxy.example.com admin@example.com
+  /usr/local/sbin/sing-box-manager install proxy.example.com admin@example.com
 ```
 
 仅安装 Trojan 和 Hysteria2：
 
 ```bash
 sudo env PROTOCOLS=trojan,hysteria2 \
-  bash sing-box-manager.sh install proxy.example.com admin@example.com
+  /usr/local/sbin/sing-box-manager install proxy.example.com admin@example.com
 ```
 
 不安装网页面板：
 
 ```bash
 sudo env ENABLE_PANEL=0 \
-  bash sing-box-manager.sh install proxy.example.com admin@example.com
+  /usr/local/sbin/sing-box-manager install proxy.example.com admin@example.com
 ```
 
 | 环境变量 | 默认值 | 说明 |
@@ -331,13 +344,17 @@ systemd 服务名称：
 
 不能自动迁移。脚本面向全新 VPS，会拒绝检测到的冲突部署。请先备份旧配置，再独立规划迁移。安装失败也可能留下部分配置和依赖，请检查错误信息及服务状态，不要直接反复覆盖安装。
 
+**首次安装提示 Existing sing-box or conflicting managed paths？**
+
+如果使用直接下载至 `/usr/local/sbin/sing-box-manager` 的方式，请确认仓库脚本已更新为 v2.0.1 或更新版本。新版允许从该路径直接安装，并会显示具体冲突项。如果仍有冲突，请检查提示中的文件及服务，不要盲目删除已有配置。
+
 **二维码或订阅不能导入？**
 
 检查客户端是否支持相应协议及 URI 格式，尤其是 AnyTLS。也可在面板中复制参数手动添加节点。反馈问题时请隐藏密码、节点 URI、订阅令牌及其他敏感信息。
 
 ## 当前状态与限制
 
-本项目当前为 v2.0，跨发行版安装适配及管理功能已编写。各发行版真实安装、SELinux Enforcing、实际 ACME 申请与续期、Shadowrocket 扫码及订阅等仍需端到端验证。脚本依赖 GitHub Release API 提供的资产 SHA-256 digest，缺少校验值时会拒绝下载。
+本项目当前为 v2.0.1，跨发行版安装适配及管理功能已编写。各发行版真实安装、SELinux Enforcing、实际 ACME 申请与续期、Shadowrocket 扫码及订阅等仍需端到端验证。脚本依赖 GitHub Release API 提供的资产 SHA-256 digest，缺少校验值时会拒绝下载。
 
 欢迎通过 GitHub Issues 提交问题和改进建议。请附上发行版、架构、sing-box 版本、相关命令及脱敏后的日志。
 
