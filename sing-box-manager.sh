@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.16 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.17 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.16
+MANAGER_VERSION=2.0.17
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -27,7 +27,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.16
+sing-box-manager v2.0.17
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
@@ -63,6 +63,11 @@ sing-box-manager v2.0.16
   cdn cert status|renew|import | cdn firewall on|refresh|off|status
     Optional Trojan-WS via Cloudflare; default TCP 2053. No API token saved.
     Configure Cloudflare Full (strict) and WebSockets in dashboard first.
+  warp install | list
+  warp client enable|disable|status|reset|forget NAME
+  warp client import NAME /path/to/wgcf-profile.conf [reserved-base64-or-csv]
+  warp client reserved NAME <base64-or-csv>
+    Optional client-only WARP (unofficial wgcf); manual Proxy selection, no VPS accounting.
   cert info|renew|test
   congestion [bbr|cubic]
   backup | restore <backup-directory> | uninstall
@@ -256,7 +261,7 @@ def validate_cdn(s):
  assert all(re.fullmatch(r'[a-f0-9]{48}',p) and p not in direct for p in vals) and len(vals)==len(set(vals)), 'CDN credentials must be independent'
 
 def config(s):
- check_accounts(s); validate_cdn(s)
+ check_accounts(s); validate_cdn(s); check_warp(s)
  validate(s); h=s['domain']; tls={'enabled':True,'certificate_path':f'/etc/letsencrypt/live/{h}/fullchain.pem','key_path':f'/etc/letsencrypt/live/{h}/privkey.pem'}
  ins=[]
  for p in P:
@@ -275,12 +280,53 @@ def config(s):
 PROFILE_MODES=(('client','combined'),('client-tun','tun'),('client-mixed','mixed'))
 # Obsolete profiles from v2.0.10: remove only these exact managed filenames.
 LEGACY_PROFILES=tuple(stem+suffix+'.json' for stem,mode in PROFILE_MODES for suffix in ('-ipv4-first','-dual'))
-def full_client(s,entries,mode,remote_ipv6):
+def warp_key(value):
+ assert isinstance(value,str) and len(base64.b64decode(value,validate=True))==32,'Invalid WireGuard key'
+ return value
+
+def warp_reserved(value):
+ if ',' in value:
+  result=[int(x.strip()) for x in value.split(',')]
+ else: result=list(base64.b64decode(value,validate=True))
+ assert len(result)==3 and all(0<=x<=255 for x in result),'Reserved must contain exactly 3 bytes'
+ return result
+
+def warp_parse(text,reserved=''):
+ import configparser,ipaddress
+ # Parse wg-quick format only; never execute hooks, routes, or commands from imported files.
+ conf=configparser.ConfigParser(interpolation=None,strict=True,inline_comment_prefixes=('#',';'))
+ conf.read_string(text)
+ assert set(conf.sections())=={'Interface','Peer'},'Expected one Interface and one Peer'
+ i,p=conf['Interface'],conf['Peer']; addr=[str(ipaddress.ip_interface(x.strip())) for x in i['Address'].split(',')]
+ assert addr and len(addr)<=2 and all(ipaddress.ip_interface(x).network.prefixlen==ipaddress.ip_interface(x).max_prefixlen for x in addr),'Expected host tunnel addresses'
+ assert len({ipaddress.ip_interface(x).version for x in addr})==len(addr),'Duplicate address family'
+ allowed=[str(ipaddress.ip_network(x.strip())) for x in p['AllowedIPs'].split(',')]
+ assert set(allowed)=={'0.0.0.0/0','::/0'} or set(allowed)=={'0.0.0.0/0'},'Expected full-tunnel peer'
+ host,port=p['Endpoint'].rsplit(':',1); host=host.strip('[]').lower(); port=int(port)
+ try: ipaddress.ip_address(host)
+ except ValueError:
+  assert len(host)<=253 and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+',host),'Invalid endpoint host'
+ assert 1<=port<=65535,'Invalid endpoint port'
+ peer={'address':host,'port':port,'public_key':warp_key(p['PublicKey']),'allowed_ips':allowed,'persistent_keepalive_interval':int(p.get('PersistentKeepalive','25'))}
+ assert 0<=peer['persistent_keepalive_interval']<=65535,'Invalid keepalive'
+ if p.get('PresharedKey'): peer['pre_shared_key']=warp_key(p['PresharedKey'])
+ if reserved or p.get('Reserved'): peer['reserved']=warp_reserved(reserved or p['Reserved'])
+ return {'type':'wireguard','tag':'WARP','system':False,'mtu':1280,'address':addr,'private_key':warp_key(i['PrivateKey']),'peers':[peer],'domain_resolver':{'server':'domestic-doh','strategy':'ipv4_only'}}
+
+def check_warp(s):
+ seen=set()
+ for n,w in s.get('warp',{}).items():
+  assert n in accounts(s) and type(w['enabled'])==bool,'Invalid WARP account'
+  e=w['endpoint']; key=warp_key(e['private_key']); assert key not in seen,'WARP private key already assigned to another user'; seen.add(key)
+
+def full_client(s,entries,mode,remote_ipv6,username='user'):
  # Client target: sing-box 1.14+; domestic IPv4, remote dual stack when VPS supports it.
  # Keep proxy bootstrap independent from the proxy itself. No plaintext DNS fallback.
  nodes=[dict(o,tag=('Trojan-WS-CDN' if o['tag']=='trojan-ws-cdn-out' else names[o['type']]),domain_resolver={'server':'domestic-doh','strategy':'ipv4_only'}) for name,o,uri in entries]
  tags=[x['tag'] for x in nodes]
- bootstrap=list(dict.fromkeys([s['domain']]+[o['server'] for o in nodes]))
+ w=s.get('warp',{}).get(username,{})
+ endpoint=w.get('endpoint') if w.get('enabled') else None
+ bootstrap=list(dict.fromkeys([s['domain']]+[o['server'] for o in nodes]+([endpoint['peers'][0]['address']] if endpoint else [])))
  assert tags and len(set(tags))==len(tags)
  assert mode in ('combined','tun','mixed')
  domestic_resolver={'server':'domestic-doh','strategy':'ipv4_only'}
@@ -330,8 +376,9 @@ def full_client(s,entries,mode,remote_ipv6):
     dns_match('domestic-doh',clash_mode='Rule',rule_set='cn-domain')],
    'final':'remote-doh',**({} if remote_ipv6 else {'strategy':'ipv4_only'}),'reverse_mapping':True},
   'inbounds':inbounds,
+  **({'endpoints':[endpoint]} if endpoint else {}),
   'outbounds':[
-   {'type':'selector','tag':'Proxy','outbounds':['Auto',*tags],'default':'Auto','interrupt_exist_connections':True},
+   {'type':'selector','tag':'Proxy','outbounds':['Auto',*tags,*(['WARP'] if endpoint else [])],'default':'Auto','interrupt_exist_connections':True},
    {'type':'urltest','tag':'Auto','outbounds':tags,'url':'https://www.gstatic.com/generate_204','interval':'3m','tolerance':100,'interrupt_exist_connections':False},
    *nodes,{'type':'direct','tag':'direct-cn','domain_resolver':domestic_resolver},
    {'type':'direct','tag':'direct','domain_resolver':remote_resolver}],
@@ -386,7 +433,7 @@ def publish_profiles(s,c,remote_ipv6,gid):
    path=base/u['token']; path.mkdir(mode=0o700); os.chown(path,0,gid); path.chmod(0o750)
    entries=user_entries(s,c,name)
    for stem,mode in PROFILE_MODES:
-    obj=full_client(s,entries,mode,remote_ipv6)
+    obj=full_client(s,entries,mode,remote_ipv6,name)
     obj['experimental']['cache_file']['cache_id']+='-'+name
     put(path/(stem+'.json'),obj,0o640,gid)
    links='\n'.join(e[2] for e in entries)+'\n'
@@ -424,7 +471,7 @@ def account_section(s):
    traffic+='<tr><td>'+html.escape(name)+'</td>'+''.join('<td>%.2f / %.2f</td>'%(a/1024**3,b/1024**3) for a,b in ((up,down),(mu,md),(tu,td)))+'</tr>'
   db.close()
  except Exception: pass
- return '<div class="downloads"><h2>独立用户与远程订阅（仅管理员）</h2><p>每个用户独立代理凭证和订阅 Token。复制对应链接到 SFM Remote Profile；仅面板开放期间可更新。链接含密码权限，请勿分享。</p><div class="table-scroll"><table><tr><th>用户</th><th>状态</th><th>远程配置</th></tr>'+''.join(rows)+'</table></div><h3>流量快照（GiB 上传 / 下载，UTC）</h3><p>生成时快照，非实时；连接事件采集可能漏记，不等同于服务商计费。CLI: sing-box-manager traffic。</p><div class="table-scroll"><table><tr><th>用户</th><th>今日</th><th>本月</th><th>累计</th></tr>'+(traffic or '<tr><td colspan="4">暂无统计</td></tr>')+'</table></div></div>'
+ return '<div class="downloads"><h2>独立用户与远程订阅（仅管理员）</h2><p>每个用户独立代理凭证和订阅 Token。WARP（如启用）仅加入完整 JSON，手动选择；不经过 VPS，不计入流量统计。复制对应链接到 SFM Remote Profile；仅面板开放期间可更新。链接含密码权限，请勿分享。</p><div class="table-scroll"><table><tr><th>用户</th><th>状态</th><th>远程配置</th></tr>'+''.join(rows)+'</table></div><h3>流量快照（GiB 上传 / 下载，UTC）</h3><p>生成时快照，非实时；连接事件采集可能漏记，不等同于服务商计费。CLI: sing-box-manager traffic。</p><div class="table-scroll"><table><tr><th>用户</th><th>今日</th><th>本月</th><th>累计</th></tr>'+(traffic or '<tr><td colspan="4">暂无统计</td></tr>')+'</table></div></div>'
 
 if cmd=='init':
  h,email,t,hy,a,p,enabled,panel=args
@@ -459,6 +506,38 @@ elif cmd=='account-candidate':
    else: u['token']=secrets.token_hex(32); u['profile']=False
   else: raise ValueError(action)
  cdn_passwords(s); c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
+elif cmd=='warp-info':
+ s=read(S); ac=accounts(s); action=args[0]; ws=s.get('warp',{})
+ if action=='list':
+  for n,u in ac.items():
+   w=ws.get(n,{}); print(n,'enabled' if w.get('enabled') else 'disabled' if w else 'not configured', 'profile on' if u.get('profile') else 'profile off',sep='\t')
+ else:
+  n=args[1]; assert n in ac,'Unknown user'; w=ws.get(n,{})
+  if action=='exists': sys.exit(0 if w else 1)
+  if action=='eligible': assert 'accounting' in s and ac[n]['enabled'] and ac[n].get('profile'),'Run user init; enable user and profile first'
+  elif action=='status':
+   print(n, 'enabled' if w.get('enabled') else 'disabled' if w else 'not configured')
+   if w:
+    e=w['endpoint']; peer=e['peers'][0]; print('Source:',w['source'],'\nPeer:',peer['address'],peer['port'],'\nReserved:', 'configured' if 'reserved' in peer else 'not supplied','\nRegistered:',w['created_at'])
+  else: assert False,'Unknown action'
+elif cmd=='warp-candidate':
+ s=read(S); action,n,*rest=args; assert 'accounting' in s and n in accounts(s),'Unknown user or accounting not initialized'
+ ws=s.setdefault('warp',{}); w=ws.get(n)
+ if action in ('register','import'):
+  assert accounts(s)[n]['enabled'] and accounts(s)[n].get('profile'),'Enable user and profile first'
+  path=pathlib.Path(rest[0]); assert path.is_file() and path.stat().st_size<=65536,'Invalid profile file'
+  endpoint=warp_parse(path.read_text(),rest[1]); new={'enabled':True,'endpoint':endpoint,'source':action,'created_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+  if action=='register':
+   a=pathlib.Path(rest[2]); assert a.is_file() and 0<a.stat().st_size<=65536,'Invalid wgcf account file'; new['account']=a.read_text()
+  ws[n]=new
+ elif action in ('enable','disable','reserved','forget'):
+  assert w,'WARP not configured'
+  if action=='forget': del ws[n]
+  elif action=='reserved': w['endpoint']['peers'][0]['reserved']=warp_reserved(rest[0])
+  else: w['enabled']=action=='enable'
+ else: raise ValueError(action)
+ if not ws: s.pop('warp',None)
+ c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
 elif cmd=='account-info':
  s=read(S); assert 'accounting' in s,'Run user init first'
  ac=accounts(s); action=args[0]; name=args[1] if len(args)>1 else 'user'
@@ -509,7 +588,7 @@ elif cmd=='refresh':
  assert len(args)==4 and args[1] in ('auto','on','off') and args[2] in ('0','1')
  ipv6_mode,ipv6_result,ipv6_reason=args[1:]; remote_ipv6=ipv6_result=='1'
  policy={'mode':ipv6_mode,'remote_ipv6':remote_ipv6,'reason':ipv6_reason,'generated_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}
- check_accounts(s); entries=user_entries(s,c,'user')
+ check_accounts(s); check_warp(s); entries=user_entries(s,c,'user')
  out={'outbounds':[e[1] for e in entries]}; links='\n'.join(e[2] for e in entries)+'\n'
  profiles={stem+'.json':full_client(s,entries,mode,remote_ipv6) for stem,mode in PROFILE_MODES}
  put(D/'outbounds.json',out); put(D/'links.txt',links)
@@ -1433,6 +1512,93 @@ cdn_cmd(){
  esac
 }
 
+# Optional client WARP. No tunnel or network route is installed on the VPS.
+warp_install() (
+ local stage asset digest version=v2.3.1 url
+ if [[ -x $BIN/wgcf ]]; then log 'Managed wgcf already installed.'; return; fi
+ install -d -m 0755 "$BIN"
+ stage=$(mktemp -d "$BIN/.wgcf-XXXXXXXX")
+ trap 'rm -rf -- "$stage"' EXIT
+ asset="wgcf_${version#v}_linux_${ARCH}"
+ url="https://api.github.com/repos/ViRb3/wgcf/releases/tags/$version"
+ curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 "$url" -o "$stage/release.json"
+ # GitHub's release asset SHA256 digest is mandatory; never run unverified binary.
+ digest=$(python3 - "$stage/release.json" "$asset" "$version" <<'PYWG'
+import json,re,sys
+j=json.load(open(sys.argv[1])); assert j['tag_name']==sys.argv[3] and not j['draft'] and not j['prerelease']
+a=[a for a in j['assets'] if a['name']==sys.argv[2]]; assert len(a)==1,'Missing wgcf asset'
+d=a[0].get('digest') or ''; assert re.fullmatch(r'sha256:[0-9a-f]{64}',d),'Release asset SHA256 unavailable'
+print(d[7:])
+PYWG
+ ) || fail 'Cannot verify wgcf release metadata; use warp client import instead.'
+ curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 90 --max-filesize 50000000 "https://github.com/ViRb3/wgcf/releases/download/$version/$asset" -o "$stage/wgcf"
+ printf '%s  %s\n' "$digest" "$stage/wgcf" | sha256sum -c - >/dev/null || fail 'wgcf SHA256 mismatch.'
+ install -m 0755 "$stage/wgcf" "$BIN/wgcf.new"; mv -f "$BIN/wgcf.new" "$BIN/wgcf"
+ log "Installed wgcf $version (verified SHA256)."
+)
+warp_apply(){
+ local path
+ cmp -s "$C" "$D/candidate.json" || fail 'Server config differs from manager state; resolve before updating WARP profiles.'
+ path=$(backup); mv -f "$D/candidate.state" "$S"; rm -f "$D/candidate.json"
+ if ! refresh; then
+  cp -p "$path/state.json" "$S"
+  refresh || { warn 'WARP profile rollback refresh failed; closing panel.'; panel_close; }
+  fail 'WARP profile change rolled back.'
+ fi
+ log 'WARP client profiles updated; server not restarted.'
+}
+warp_register() (
+ local name=$1 pending reply
+ runhelper warp-info eligible "$name"
+ [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] || fail 'Invalid user name.'
+ warn 'wgcf is unofficial. Only register devices you own; WARP availability is not guaranteed.'
+ read -rp 'Accept Cloudflare WARP terms and register this device? [y/N]: ' reply
+ [[ $reply == [yY] || $reply == [yY][eE][sS] ]] || fail 'Cancelled.'
+ warp_install
+ install -d -m 0700 "$D/warp-pending"
+ pending="$D/warp-pending/$name"
+ install -d -m 0700 "$pending"
+ cd "$pending"
+ # Resume after a failed generate, rather than repeatedly registering devices.
+ if [[ ! -s wgcf-account.toml ]]; then
+  timeout 120 "$BIN/wgcf" register --accept-tos >"$pending/register.log" 2>&1 || fail 'Registration failed; inspect root-only pending register.log before retrying.'
+ fi
+ timeout 120 "$BIN/wgcf" generate >"$pending/generate.log" 2>&1 || fail 'wgcf generate failed; pending account and root-only generate.log retained for retry.'
+ chmod 600 wgcf-account.toml wgcf-profile.conf
+ runhelper warp-candidate register "$name" "$pending/wgcf-profile.conf" '' "$pending/wgcf-account.toml"
+ warp_apply
+ rm -rf -- "$pending"
+ warn 'wgcf profile may lack Cloudflare reserved bytes. If needed, supply actual device bytes with warp client reserved NAME VALUE; do not invent them.'
+)
+warp_cmd(){
+ managed; local action=${1:-list} op=${2:-} name=${3:-} reply
+ accounting_enabled || fail 'Run user init first.'
+ case $action in
+  install) [[ $# == 1 ]] || fail 'warp install'; warp_install;;
+  list) [[ $# -le 1 ]] || fail 'warp list'; runhelper warp-info list;;
+  client)
+   [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$ ]] || fail 'Specify a valid user name.'
+   case $op in
+    status) [[ $# == 3 ]] || fail 'warp client status NAME'; runhelper warp-info status "$name";;
+    enable) [[ $# == 3 ]] || fail 'warp client enable NAME'; runhelper warp-info eligible "$name"
+     if runhelper warp-info exists "$name"; then runhelper warp-candidate enable "$name"; warp_apply; else warp_register "$name"; fi;;
+    disable) [[ $# == 3 ]] || fail 'warp client disable NAME'; runhelper warp-candidate disable "$name"; warp_apply; warn 'Downloaded WARP credentials remain usable until revoked at provider.';;
+    reset) [[ $# == 3 ]] || fail 'warp client reset NAME'; runhelper warp-info eligible "$name"
+     warn 'Reset registers new credentials; it does not revoke the old Cloudflare device.'
+     read -rp 'Continue? Type RESET: ' reply; [[ $reply == RESET ]] || fail 'Cancelled.'; warp_register "$name";;
+    forget) [[ $# == 3 ]] || fail 'warp client forget NAME'; warn 'Removes credentials from current manager state only, not from backups or Cloudflare.'
+     read -rp 'Type FORGET: ' reply; [[ $reply == FORGET ]] || fail 'Cancelled.'; runhelper warp-candidate forget "$name"; warp_apply;;
+    import) [[ $# == 4 || $# == 5 ]] || fail 'warp client import NAME FILE [reserved-base64-or-csv]'; runhelper warp-info eligible "$name"
+     if runhelper warp-info exists "$name"; then read -rp 'Replace existing local credentials (not remote revocation)? Type REPLACE: ' reply; [[ $reply == REPLACE ]] || fail 'Cancelled.'; fi
+     runhelper warp-candidate import "$name" "$4" "${5:-}"; warp_apply;;
+    reserved) [[ $# == 4 ]] || fail 'warp client reserved NAME <base64-or-csv>'; runhelper warp-candidate reserved "$name" "$4"; warp_apply;;
+    revoke) fail 'Remote device revocation is not implemented. Revoke with the provider; disable/forget only affect local distribution.';;
+    *) fail 'warp client enable|disable|status|reset|forget|import|reserved NAME';;
+   esac;;
+  *) fail 'warp install|list|client ...';;
+ esac
+}
+
 cert_cmd(){
  managed; local h; h=$(state domain)
  case ${1:-info} in
@@ -1538,6 +1704,9 @@ manager_self_change() (
  esac
  manager_file_check "$stage" || fail 'Candidate failed manager header, size or Bash syntax validation; installed manager unchanged.'
  newver=$(manager_file_version "$stage")
+ if [[ $action == self-rollback && -s $S ]] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("warp") else 1)' "$S"; then
+  [[ $(printf '%s\n' 2.0.17 "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Cannot roll back to manager without WARP support.'
+ fi
  if [[ $action == self-rollback && -s $S ]] && cdn_configured; then
   [[ $(printf '%s\n' 2.0.16 "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Cannot roll back to manager without CDN state support.'
  fi
@@ -1584,7 +1753,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.16 ===
+=== sing-box Manager v2.0.17 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -1601,6 +1770,7 @@ menu(){
 27 Close panel              28 Client IPv6 policy
 29 Users / accounting       30 Remote profiles
 31 Traffic report          32 Cloudflare CDN
+33 Client WARP
  0 Exit
 EOF
  local n p v; read -rp 'Select: ' n
@@ -1615,7 +1785,7 @@ EOF
  17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
  18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
  19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
- 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 28) read -rp 'IPv6 policy (status/test/auto/on/off; blank=status): ' v; dispatch client ipv6 "${v:-status}";; 29) read -rp 'init/list/add/disable/enable/password: ' v; case $v in init|list) user_cmd "$v";; *) read -rp 'User name: ' p; user_cmd "$v" "$p";; esac;; 30) read -rp 'on/off/rotate/revoke/info/open/close/status: ' v; case $v in open) read -rp 'Minutes (blank=15): ' p; profile_cmd open "${p:-15}";; close|status) profile_cmd "$v";; *) read -rp 'User (blank=user): ' p; profile_cmd "$v" "${p:-user}";; esac;; 31) traffic_cmd;; 32) read -rp 'setup/enable/disable/status/test: ' v; cdn_cmd "$v";; 0) return;; *) fail 'Invalid option.';;
+ 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 28) read -rp 'IPv6 policy (status/test/auto/on/off; blank=status): ' v; dispatch client ipv6 "${v:-status}";; 29) read -rp 'init/list/add/disable/enable/password: ' v; case $v in init|list) user_cmd "$v";; *) read -rp 'User name: ' p; user_cmd "$v" "$p";; esac;; 30) read -rp 'on/off/rotate/revoke/info/open/close/status: ' v; case $v in open) read -rp 'Minutes (blank=15): ' p; profile_cmd open "${p:-15}";; close|status) profile_cmd "$v";; *) read -rp 'User (blank=user): ' p; profile_cmd "$v" "${p:-user}";; esac;; 31) traffic_cmd;; 32) read -rp 'setup/enable/disable/status/test: ' v; cdn_cmd "$v";; 33) read -rp 'install/list/enable/disable/status/reset/import/forget/reserved: ' v; case $v in install|list) warp_cmd "$v";; import) read -rp 'User: ' p; read -rp 'Profile file: ' f; warp_cmd client import "$p" "$f";; reserved) read -rp 'User: ' p; read -rp 'Reserved (base64 or 3 comma-separated bytes): ' f; warp_cmd client reserved "$p" "$f";; *) read -rp 'User: ' p; warp_cmd client "$v" "$p";; esac;; 0) return;; *) fail 'Invalid option.';;
  esac
 }
 dispatch(){
@@ -1638,7 +1808,7 @@ dispatch(){
   rollback) managed; local v=${1:-}; if [[ -z $v && -f $D/previous-version ]]; then v=$(cat "$D/previous-version"); fi; version_change "${v#v}";;
   versions) managed; ls -1 "$BIN/versions"; echo "Current: $(readlink "$BIN/current")";;
   password|port|protocol) change "$cmd" "$@";;
-  panel) panel_cmd "$@";; subscription) subscription "$@";; user|users) user_cmd "$@";; profile) profile_cmd "$@";; traffic) traffic_cmd "$@";; cdn) cdn_cmd "$@";; cert) cert_cmd "$@";;
+  panel) panel_cmd "$@";; subscription) subscription "$@";; user|users) user_cmd "$@";; profile) profile_cmd "$@";; traffic) traffic_cmd "$@";; cdn) cdn_cmd "$@";; warp) warp_cmd "$@";; cert) cert_cmd "$@";;
   congestion) managed; congestion "$@";; backup) backup;;
   restore) managed; [[ -n ${1:-} && -s $1/state.json ]] || fail 'Specify backup directory.'; runhelper restore-candidate "$1"; apply_candidate;;
   uninstall) uninstall;; _renew-hook) renew_hook;; help) usage;; *) usage; fail 'Unknown command.';;
