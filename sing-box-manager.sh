@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+# sing-box Manager 2.0 — native deployment, dedicated VPS, systemd.
+set -Eeuo pipefail
+umask 077
+export LC_ALL=C
+D=/etc/sing-box-manager
+BIN=/usr/local/lib/sing-box-manager
+N=/etc/nginx/sing-box-manager
+WEB=/var/www/sing-box-manager
+BACK=/var/backups/sing-box-manager
+SELF=/usr/local/sbin/sing-box-manager
+C=$D/config.json
+S=$D/state.json
+UNIT=sing-box-manager-proxy.service
+PANEL=sing-box-manager-panel.service
+TIMER=sing-box-manager-renew.timer
+HOOK=/etc/letsencrypt/renewal-hooks/deploy/91-sing-box-manager
+SYS=/etc/sysctl.d/99-sing-box-manager.conf
+PROTO=(trojan hysteria2 anytls)
+fail(){ echo "ERROR: $*" >&2; exit 1; }
+log(){ printf '\n==> %s\n' "$*" >&2; }
+warn(){ echo "WARNING: $*" >&2; }
+trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
+usage(){ cat <<'EOF'
+sing-box-manager v2.0
+  install [domain email] [version]    (fresh VPS only)
+  status | start | stop | restart | logs | client
+  update [version] | rollback [version] | versions
+  password <trojan|hysteria2|anytls>  (generate new random password)
+  port <protocol> <port> | protocol <protocol> <on|off>
+  panel info|refresh|password|start|stop
+  subscription on|off|rotate|info
+  cert info|renew|test
+  congestion [bbr|cubic]
+  backup | restore <backup-directory> | uninstall
+  help | doctor
+No arguments: interactive menu.
+Install environment: TROJAN_PORT=443 HY2_PORT=443 ANYTLS_PORT=8443
+  PANEL_PORT=9443 PROTOCOLS=trojan,hysteria2,anytls ENABLE_PANEL=1
+  FIREWALL_ZONE=public (optional; active firewall only)
+  REUSE_NGINX=1 (explicitly reuse an inactive nginx package; no existing running nginx)
+No Docker, no automatic firewall activation, no automatic binary upgrades.
+EOF
+}
+[[ ${1:-} != help && ${1:-} != --help ]] || { usage; exit; }
+[[ $EUID == 0 ]] || fail 'Run as root.'
+. /etc/os-release
+major=${VERSION_ID%%.*}
+case "$ID:$VERSION_ID" in
+ debian:12|debian:13|ubuntu:22.04|ubuntu:24.04) FAMILY=apt; NGROUP=www-data;;
+ rocky:9*|rocky:10*|almalinux:9*|almalinux:10*|centos:9*|centos:10*) FAMILY=dnf; NGROUP=nginx;;
+ *) fail "Unsupported distribution: $ID $VERSION_ID";;
+esac
+case $(uname -m) in x86_64) ARCH=amd64;; aarch64|arm64) ARCH=arm64;; *) fail 'Only x86_64 and ARM64 supported.';; esac
+[[ $(ps -p 1 -o comm=) == systemd ]] || fail 'systemd required.'
+# Serialize manager operations, including deploy hooks. Certbot hook avoids nested lock.
+if [[ ${1:-} != _renew-hook ]]; then
+ mkdir -p /run/lock
+ exec 9>/run/lock/sing-box-manager.lock
+ flock -n 9 || fail 'Another manager operation is running.'
+fi
+managed(){ [[ -f $D/managed && -s $S && -s $C ]] || fail 'No managed installation. Run install.'; }
+# Only root-owned state; never source configuration as shell code.
+state(){ python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))[sys.argv[2]]; print(v)' "$S" "$1"; }
+port_ok(){ [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 && $1 != 80 )); }
+free_port(){ local result; result=$(ss -H "-l$1" "sport = :$2") || fail "Cannot inspect port $2."; [[ -z $result ]] || fail "Port $2 ($1) in use."; }
+wait_active(){ sleep 2; systemctl is-active --quiet "$1"; }
+prereqs(){
+ log "Install dependencies ($FAMILY)"
+ if [[ $FAMILY == apt ]]; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends ca-certificates curl python3 openssl certbot iproute2 kmod util-linux tar coreutils procps
+ else
+  dnf install -y ca-certificates python3 openssl iproute kmod util-linux tar coreutils procps-ng dnf-plugins-core
+  command -v curl >/dev/null || dnf install -y curl
+  dnf install -y epel-release
+  if [[ $ID == centos ]]; then dnf install -y epel-next-release || warn 'EPEL Next unavailable; continuing with EPEL.'; fi
+  # CRB provides some EPEL dependencies. No other repo changes.
+  dnf config-manager --set-enabled crb 2>/dev/null || warn 'CRB not enabled; enable it manually if dependencies fail.'
+  dnf install -y certbot
+ fi
+}
+panel_deps(){
+ if [[ $FAMILY == apt ]]; then apt-get install -y --no-install-recommends nginx apache2-utils qrencode
+ else dnf install -y nginx httpd-tools qrencode policycoreutils-python-utils; fi
+ # On a fresh VPS nginx package may start its stock port 80 listener. Use our own unit instead.
+ systemctl disable --now nginx.service >/dev/null 2>&1 || true
+ if systemctl is-active --quiet nginx.service || pgrep -x nginx >/dev/null; then fail 'Stock Nginx still running; refusing to start panel.'; fi
+}
+firewall(){
+ local rule=$1 zone iface
+ if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
+  if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then fail 'Both ufw and firewalld active.'; fi
+  ufw allow "$rule"
+ elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+  zone=${FIREWALL_ZONE:-}; if [[ -z $zone ]]; then
+   iface=$(ip -4 route show default | awk 'NR==1 {for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1);exit}}')
+   [[ -n $iface ]] || fail 'Set FIREWALL_ZONE.'
+   zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)
+   [[ -n $zone && $zone != 'no zone' ]] || zone=$(firewall-cmd --get-default-zone)
+  fi
+  firewall-cmd --zone="$zone" --add-port="$rule"
+  firewall-cmd --permanent --zone="$zone" --add-port="$rule"
+ else warn "No managed active firewall: manually allow $rule if needed."; fi
+}
+selinux_panel(){
+ if command -v getenforce >/dev/null && [[ $(getenforce) != Disabled ]]; then
+  local p; p=$(state panel_port)
+  # Add an http_port_t mapping only if necessary. Refuse conflicts instead of relabeling other services.
+  if ! semanage port -a -t http_port_t -p tcp "$p" 2>/dev/null; then
+   semanage port -l | python3 -c 'import sys; p=int(sys.argv[1]); ok=False
+for line in sys.stdin:
+ a=line.split(None,2)
+ if len(a)!=3 or a[:2]!=["http_port_t","tcp"]: continue
+ for r in a[2].replace(" ","").strip().split(","):
+  b=r.split("-"); ok |= int(b[0])<=p<=int(b[-1])
+sys.exit(0 if ok else 1)' "$p" || fail "SELinux port $p belongs to another type; choose a different PANEL_PORT."
+  fi
+  restorecon -RF "$N" "$WEB"
+ fi
+}
+# Download official archive, require GitHub release asset SHA-256. Extract only regular binary.
+fetch_version(){
+ local requested=${1:-latest} tmp version url digest member target
+ [[ $requested == latest || $requested =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Use a stable version such as 1.14.1.'
+ tmp=$(mktemp -d); local api=https://api.github.com/repos/SagerNet/sing-box/releases
+ if [[ $requested == latest ]]; then url=$api/latest; else url=$api/tags/v${requested#v}; fi
+ if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$url" -o "$tmp/release.json"; then rm -rf "$tmp"; return 1; fi
+ local metadata
+ if ! metadata=$(python3 - "$tmp/release.json" "$ARCH" <<'PY'
+import json,re,sys
+r=json.load(open(sys.argv[1])); v=r['tag_name'].removeprefix('v')
+assert not r['draft'] and not r['prerelease'] and re.fullmatch(r'\d+\.\d+\.\d+',v) and tuple(map(int,v.split('.'))) >= (1,12,0)
+name=f'sing-box-{v}-linux-{sys.argv[2]}.tar.gz'; a=next(a for a in r['assets'] if a['name']==name)
+d=a.get('digest') or ''; assert re.fullmatch(r'sha256:[a-f0-9]{64}',d), 'Missing asset digest; refusing unverified archive'
+url=f'https://github.com/SagerNet/sing-box/releases/download/v{v}/{name}'; assert a['browser_download_url']==url
+print(v,url,d.split(':')[1])
+PY
+ ); then rm -rf "$tmp"; return 1; fi
+ read -r version url digest <<< "$metadata"
+ target=$BIN/versions/$version
+ if [[ ! -x $target/sing-box ]]; then
+  log "Download sing-box $version ($ARCH)"
+  if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 "$url" -o "$tmp/archive" || ! printf '%s  %s\n' "$digest" "$tmp/archive" | sha256sum -c - >&2; then rm -rf "$tmp"; return 1; fi
+  if ! python3 - "$tmp/archive" "$tmp/sing-box" <<'PY'
+import tarfile,sys,shutil,pathlib
+with tarfile.open(sys.argv[1],'r:gz') as t:
+ m=[m for m in t if pathlib.PurePosixPath(m.name).name=='sing-box' and m.isfile()]; assert len(m)==1 and m[0].size<300*1024*1024
+ with t.extractfile(m[0]) as src,open(sys.argv[2],'wb') as dst: shutil.copyfileobj(src,dst)
+PY
+  then rm -rf "$tmp"; return 1; fi
+  install -d -m 0755 "$target"
+  install -m 0755 "$tmp/sing-box" "$target/sing-box"
+ fi
+ rm -rf "$tmp"
+ "$target/sing-box" version >&2 || return 1
+ printf '%s\n' "$version"
+}
+activate(){ local v=$1; [[ -x $BIN/versions/$v/sing-box ]] || fail 'Version not installed.'; ln -sfn "versions/$v" "$BIN/current.new"; mv -Tf "$BIN/current.new" "$BIN/current"; }
+check_config(){ "$BIN/current/sing-box" check -c "${1:-$C}"; }
+# Python helper: config generation, state/port validation, client assets, URI and QR generation.
+helper(){ python3 - "$@" <<'PY'
+import base64,grp,html,json,os,pathlib,re,secrets,subprocess,sys,tempfile
+from urllib.parse import quote,urlencode
+cmd,*args=sys.argv[1:]; D=pathlib.Path(args.pop(0)); W=pathlib.Path(args.pop(0)); C=D/'config.json'; S=D/'state.json'
+P=('trojan','hysteria2','anytls'); names={'trojan':'Trojan','hysteria2':'Hysteria2','anytls':'AnyTLS'}
+def read(p): return json.loads(p.read_text())
+def put(p,data,mode=0o600,gid=0):
+ if not isinstance(data,str): data=json.dumps(data,indent=2,ensure_ascii=False)+'\n'
+ fd,tmp=tempfile.mkstemp(dir=p.parent)
+ try:
+  with os.fdopen(fd,'w') as f: f.write(data)
+  os.chmod(tmp,mode); os.chown(tmp,0,gid); os.replace(tmp,p)
+ finally:
+  if os.path.exists(tmp): os.unlink(tmp)
+def validate(s):
+ h=s['domain']; assert len(h)<=253 and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+',h) and all(len(x)<=63 for x in h.split('.')),'Invalid domain'
+ assert set(s['ports'])==set(P) and s['enabled'] and set(s['enabled'])<=set(P) and len(s['enabled'])==len(set(s['enabled']))
+ assert type(s['panel'])==bool
+ for p in [*s['ports'].values(),s['panel_port']]: assert type(p)==int and 1<=p<=65535 and p!=80
+ tcp=[s['ports'][p] for p in s['enabled'] if p!='hysteria2']+([s['panel_port']] if s['panel'] else [])
+ assert len(tcp)==len(set(tcp)), 'TCP port collision'
+ assert set(s['passwords'])==set(P) and all(re.fullmatch(r'[0-9a-f]{48}',x) for x in s['passwords'].values())
+def config(s):
+ validate(s); h=s['domain']; tls={'enabled':True,'certificate_path':f'/etc/letsencrypt/live/{h}/fullchain.pem','key_path':f'/etc/letsencrypt/live/{h}/privkey.pem'}
+ ins=[]
+ for p in P:
+  if p not in s['enabled']: continue
+  i={'type':p,'tag':p+'-in','listen':'0.0.0.0','listen_port':s['ports'][p],'users':[{'name':'user','password':s['passwords'][p]}],'tls':tls}
+  if p=='hysteria2': i['ignore_client_bandwidth']=True
+  ins.append(i)
+ return {'log':{'level':'warn','timestamp':True},'inbounds':ins,'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}}
+if cmd=='init':
+ h,email,t,hy,a,p,enabled,panel=args
+ s={'domain':h,'email':email,'ports':dict(zip(P,map(int,(t,hy,a)))),'panel_port':int(p),'enabled':enabled.split(','),'panel':panel=='1','passwords':{x:secrets.token_hex(24) for x in P}}
+ c=config(s); put(S,s); put(C,c)
+elif cmd=='candidate':
+ action,p,value=args; s=read(S); assert p in P
+ if action=='port': s['ports'][p]=int(value)
+ elif action=='password': s['passwords'][p]=secrets.token_hex(24)
+ elif action=='protocol':
+  assert value in ('on','off'); s['enabled']=[x for x in P if (x==p and value=='on') or (x!=p and x in s['enabled'])]
+ else: raise ValueError(action)
+ c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
+elif cmd=='restore-candidate':
+ s=read(pathlib.Path(args[0])/'state.json'); old=read(S)
+ assert all(s[k]==old[k] for k in ('domain','email','panel','panel_port')), 'Restore only to same domain and panel settings'
+ c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
+elif cmd=='rules':
+ s=read(pathlib.Path(args[0])); validate(s)
+ for p in s['enabled']: print(str(s['ports'][p])+('/udp' if p=='hysteria2' else '/tcp'))
+elif cmd=='refresh':
+ s=read(S); h=s['domain']; validate(s); c=read(C); entries=[]
+ for i in c['inbounds']:
+  p=i['type']; port=i['listen_port']; password=i['users'][0]['password']; name=names[p]+'-'+h
+  o={'type':p,'tag':p+'-out','server':h,'server_port':port,'password':password,'tls':{'enabled':True,'server_name':h,'insecure':False}}
+  q={'sni':h,'insecure':'0'} if p!='trojan' else {'sni':h,'security':'tls','allowInsecure':'0'}
+  path='/' if p!='trojan' else ''
+  uri=f'{p}://{quote(password,safe="")}@{h}:{port}{path}?{urlencode(q)}#{quote(name)}'
+  entries.append((name,o,uri))
+ out={'outbounds':[e[1] for e in entries]}; links='\n'.join(e[2] for e in entries)+'\n'
+ put(D/'outbounds.json',out); put(D/'links.txt',links)
+ if not s['panel']: sys.exit(0)
+ gid=grp.getgrnam(args[0]).gr_gid; e=html.escape; cards=[]
+ for n,(name,o,uri) in enumerate(entries):
+  svg=subprocess.run(['qrencode','-t','SVG','-o','-','-l','M','-m','4'],input=uri.encode(),stdout=subprocess.PIPE,check=True).stdout
+  assert b'<svg' in svg
+  img='data:image/svg+xml;base64,'+base64.b64encode(svg).decode()
+  cards.append(f'''<article><h2>{e(name)}</h2><img class="qr" src="{img}" alt="节点二维码"><p>{'UDP' if o['type']=='hysteria2' else 'TCP'} · {o['server_port']} · TLS 验证开启</p><p>服务器 / SNI：{e(h)}</p><label>密码<input id="p{n}" type="password" readonly value="{e(o['password'],quote=True)}"></label><button data-toggle="p{n}">显示/隐藏</button><button data-copy="p{n}">复制密码</button><label>节点链接<textarea id="u{n}" readonly rows="4">{e(uri)}</textarea></label><button data-copy="u{n}">复制链接</button> <a href="{e(uri,quote=True)}">打开客户端</a></article>''')
+ token=(D/'subscription.token').read_text().strip() if (D/'subscription.token').exists() else ''
+ sub=f'<p>订阅地址（相当于密码，请勿分享）</p><textarea id="sub" readonly>https://{e(h)}:{s["panel_port"]}/sub/{e(token)}</textarea><button data-copy="sub">复制订阅</button>' if token else ''
+ page='''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box 配置</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head><body><main><h1>sing-box 客户端配置</h1><p>使用 Shadowrocket 扫码或手动导入。请勿分享二维码或链接。</p><a href="/outbounds.json" download>下载 sing-box outbounds.json（片段）</a>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
+ css='''*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182438;font:15px/1.6 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:24px}article{background:white;border:1px solid #dce2e9;border-radius:12px;padding:18px;min-width:0}h2{font-size:20px;overflow-wrap:anywhere}.qr{display:block;width:208px;max-width:100%;margin:auto}input,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;overflow-wrap:anywhere}button{padding:7px 10px;margin:5px 5px 8px 0;background:#245579;color:white;border:0;border-radius:5px;cursor:pointer}a{color:#245579}footer{margin-top:24px;color:#65758a}'''
+ js='''document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.copy||b.dataset.toggle;if(!id)return;const el=document.getElementById(id);if(b.dataset.toggle){el.type=el.type==='password'?'text':'password';return}try{await navigator.clipboard.writeText(el.value);document.getElementById('status').textContent='已复制'}catch{document.getElementById('status').textContent='请手动复制'}});'''
+ for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out)]: put(W/name,data,0o640,gid)
+ # This file stays outside web root, and is readable only by the nginx group.
+ if token: put(W.parent/'sing-box-manager-subscription',base64.b64encode(links.encode()).decode()+'\n',0o640,gid)
+else: raise ValueError(cmd)
+PY
+}
+runhelper(){ local cmd=$1; shift; helper "$cmd" "$D" "$WEB" "$@"; }
+refresh(){ runhelper refresh "$NGROUP" || return 1; if [[ $(state panel) == True ]] && command -v restorecon >/dev/null; then restorecon -RF "$WEB" || return 1; if [[ -e /var/www/sing-box-manager-subscription ]]; then restorecon -F /var/www/sing-box-manager-subscription || return 1; fi; fi; }
+copy_panel_cert(){
+ local h; h=$(state domain)
+ install -m 0644 "/etc/letsencrypt/live/$h/fullchain.pem" "$N/fullchain.pem.new"
+ install -m 0600 "/etc/letsencrypt/live/$h/privkey.pem" "$N/privkey.pem.new"
+ mv -f "$N/fullchain.pem.new" "$N/fullchain.pem"; mv -f "$N/privkey.pem.new" "$N/privkey.pem"
+ if command -v restorecon >/dev/null; then restorecon -RF "$N"; fi
+}
+nginx_conf(){
+ local h p token='' sub=''; h=$(state domain); p=$(state panel_port)
+ if [[ -s $D/subscription.token ]]; then
+  token=$(cat "$D/subscription.token"); [[ $token =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid token.'
+  sub="location = /sub/$token { auth_basic off; alias /var/www/sing-box-manager-subscription; default_type text/plain; }"
+ fi
+ cat > "$N/nginx.conf" <<EOF
+user $NGROUP;
+worker_processes 1;
+pid /run/nginx.pid;
+error_log /var/log/nginx/error.log crit;
+events { worker_connections 128; }
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    server_tokens off;
+    access_log off;
+    limit_req_zone \$binary_remote_addr zone=sbm:1m rate=30r/m;
+    server {
+        listen 0.0.0.0:$p ssl;
+        server_name $h;
+        ssl_certificate $N/fullchain.pem;
+        ssl_certificate_key $N/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        root $WEB;
+        index index.html;
+        auth_basic "Private sing-box panel";
+        auth_basic_user_file $N/htpasswd;
+        limit_req zone=sbm burst=20 nodelay;
+        limit_req_status 429;
+        add_header Cache-Control "no-store, private" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" always;
+        location / { try_files \$uri \$uri/ =404; }
+        $sub
+    }
+}
+EOF
+ chmod 0600 "$N/nginx.conf"
+ /usr/sbin/nginx -t -c "$N/nginx.conf"
+}
+panel_setup(){
+ local password h p code; h=$(state domain); p=$(state panel_port)
+ install -d -o root -g "$NGROUP" -m 0750 "$N" "$WEB"
+ password=$(openssl rand -hex 18)
+ printf '%s\n' "$password" | htpasswd -i -B -C 10 -c "$N/htpasswd" admin >/dev/null
+ chown root:"$NGROUP" "$N/htpasswd"; chmod 0640 "$N/htpasswd"
+ printf 'URL: https://%s:%s/\nUsername: admin\nInitial password: %s\n' "$h" "$p" "$password" > "$D/panel-login.txt"
+ copy_panel_cert; refresh; selinux_panel; nginx_conf
+ cat > "/etc/systemd/system/$PANEL" <<EOF
+[Unit]
+Description=sing-box Manager private HTTPS panel
+After=network.target
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/nginx -t -c $N/nginx.conf
+ExecStart=/usr/sbin/nginx -c $N/nginx.conf -g 'daemon off;'
+ExecReload=/usr/sbin/nginx -c $N/nginx.conf -s reload
+KillSignal=SIGQUIT
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOF
+ firewall "$p/tcp"
+ systemctl daemon-reload; systemctl enable --now "$PANEL"; wait_active "$PANEL" || fail 'Panel did not start.'
+ for path in / /outbounds.json; do
+  code=$(curl -sS --max-time 10 --resolve "$h:$p:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$h:$p$path")
+  [[ $code == 401 ]] || fail "Panel authentication check failed ($path: $code)."
+ done
+ code=$(printf 'user = "admin:%s"\n' "$password" | curl --config - -sS --max-time 10 --resolve "$h:$p:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$h:$p/")
+ [[ $code == 200 ]] || fail 'Authenticated page check failed.'
+ unset password
+}
+congestion(){
+ local algo=${1:-}; if [[ -z $algo ]]; then sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc; return; fi
+ [[ $algo == bbr || $algo == cubic ]] || fail 'Use bbr or cubic.'
+ modprobe "tcp_$algo" 2>/dev/null || true; modprobe sch_fq 2>/dev/null || true
+ sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw "$algo" || fail "$algo not supported by this kernel."
+ local old q; old=$(sysctl -n net.ipv4.tcp_congestion_control); q=$(sysctl -n net.core.default_qdisc)
+ if ! sysctl -w "net.core.default_qdisc=fq" "net.ipv4.tcp_congestion_control=$algo"; then
+  sysctl -w "net.core.default_qdisc=$q" "net.ipv4.tcp_congestion_control=$old" || true; fail 'Kernel rejected setting.'
+ fi
+ printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = %s\n' "$algo" > "$SYS"
+ sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+}
+install_all(){
+ if [[ -f $D/managed ]]; then fail 'Managed or partial installation exists. Use status/doctor, or uninstall before reinstalling.'; fi
+ local h=${1:-} email=${2:-} version=${3:-latest} p rule
+ [[ -n $h ]] || read -rp 'DNS domain: ' h; h=${h,,}
+ [[ -n $email ]] || read -rp 'ACME email: ' email
+ [[ $h =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ && ${#h} -le 253 ]] || fail 'Invalid domain.'
+ [[ $email =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail 'Invalid email.'
+ [[ ${ENABLE_PANEL:-1} =~ ^[01]$ ]] || fail 'ENABLE_PANEL must be 0 or 1.'
+ for p in "${TROJAN_PORT:-443}" "${HY2_PORT:-443}" "${ANYTLS_PORT:-8443}" "${PANEL_PORT:-9443}"; do port_ok "$p" || fail 'Invalid port.'; done
+ # Refuse foreign deployments and existing managed paths. Do not silently migrate legacy scripts.
+ if command -v sing-box >/dev/null || systemctl cat sing-box.service >/dev/null 2>&1 || [[ -e /etc/sing-box-oneclick || -e /etc/sing-box/config.json || -e $D || -e $BIN || -e $N || -e $WEB || -e $SYS || -e $HOOK || -e $SELF || -e /var/www/sing-box-manager-subscription ]]; then fail 'Existing sing-box or conflicting managed paths. No automatic migration.'; fi
+ for p in "$UNIT" "$PANEL" "$TIMER" sing-box-manager-renew.service; do [[ ! -e /etc/systemd/system/$p ]] || fail "Existing unit: $p"; done
+ if [[ ${ENABLE_PANEL:-1} == 1 ]] && { command -v nginx >/dev/null || [[ -d /etc/nginx ]]; }; then
+  [[ ${REUSE_NGINX:-0} == 1 ]] || fail 'Existing Nginx detected. Use ENABLE_PANEL=0, a fresh VPS, or REUSE_NGINX=1 for an inactive package.'
+  if systemctl is-active --quiet nginx.service || pgrep -x nginx >/dev/null; then fail 'Existing Nginx is running; will not stop or replace it.'; fi
+ fi
+ prereqs
+ free_port t 80
+ # Validate generated state before committing changes to the managed installation.
+ local tmp; tmp=$(mktemp -d)
+ if ! helper init "$tmp" "$WEB" "$h" "$email" "${TROJAN_PORT:-443}" "${HY2_PORT:-443}" "${ANYTLS_PORT:-8443}" "${PANEL_PORT:-9443}" "${PROTOCOLS:-trojan,hysteria2,anytls}" "${ENABLE_PANEL:-1}"; then rm -rf "$tmp"; fail 'Invalid protocol or port configuration.'; fi
+ local rules; rules=$(helper rules "$tmp" "$WEB" "$tmp/state.json")
+ while read -r rule; do [[ -n $rule ]] || continue; if [[ $rule == */tcp ]]; then free_port t "${rule%/*}"; else free_port u "${rule%/*}"; fi; done <<< "$rules"
+ if [[ ${ENABLE_PANEL:-1} == 1 ]]; then free_port t "${PANEL_PORT:-9443}"; fi
+ install -d -m 0700 "$D"; touch "$D/managed"; mv "$tmp/state.json" "$S"; mv "$tmp/config.json" "$C"; rmdir "$tmp"
+ # Mark ownership before any installed services, so uninstall can clean a partial installation.
+ install -d -m 0755 "$BIN/versions"
+ install -m 0755 "$(readlink -f "${BASH_SOURCE[0]}")" "$SELF"
+ if [[ $(state panel) == True ]]; then panel_deps; fi
+ free_port t 80
+ firewall 80/tcp
+ while read -r rule; do [[ -n $rule ]] && firewall "$rule"; done <<< "$rules"
+ log 'Request TLS certificate; public DNS and TCP 80 must already work.'
+ certbot certonly --standalone --preferred-challenges http --non-interactive --agree-tos --email "$email" --cert-name "$h" -d "$h" --keep-until-expiring
+ version=$(fetch_version "$version") || fail 'Release download or validation failed.'
+ activate "$version"; check_config
+ cat > "/etc/systemd/system/$UNIT" <<EOF
+[Unit]
+Description=sing-box Manager proxy
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+ExecStartPre=$BIN/current/sing-box check -c $C
+ExecStart=$BIN/current/sing-box run -c $C
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
+EOF
+ systemctl daemon-reload; systemctl enable --now "$UNIT"; wait_active "$UNIT" || fail 'Proxy failed to start.'
+ if [[ $(state panel) == True ]]; then panel_setup; else refresh; fi
+ install -d -m 0755 "$(dirname "$HOOK")"
+ cat > "$HOOK" <<EOF
+#!/bin/sh
+[ "\${RENEWED_LINEAGE:-}" = "/etc/letsencrypt/live/$h" ] || exit 0
+exec $SELF _renew-hook
+EOF
+ chmod 0755 "$HOOK"
+ cat > /etc/systemd/system/sing-box-manager-renew.service <<EOF
+[Unit]
+Description=Renew sing-box Manager TLS certificate
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/certbot renew --cert-name $h --quiet
+EOF
+ cat > "/etc/systemd/system/$TIMER" <<'EOF'
+[Unit]
+Description=Check sing-box Manager certificate twice daily
+[Timer]
+OnCalendar=*-*-* 03,15:00:00
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+ systemctl daemon-reload; systemctl enable --now "$TIMER"
+ # Optional optimization must not undo a working installation on unsupported kernels.
+ ( congestion bbr ) || warn 'BBR unavailable or blocked; current TCP settings retained.'
+ touch "$D/ready"
+ log 'Installation finished. Provider firewall must also allow the configured ports.'
+ panel_info
+ printf 'Client links: sudo sing-box-manager client\nManagement: sudo sing-box-manager\n'
+}
+backup(){
+ managed; install -d -m 0700 "$BACK"
+ local path; path=$(mktemp -d "$BACK/$(date +%Y%m%d-%H%M%S)-XXXXXX")
+ cp -p "$S" "$C" "$path/"; readlink "$BIN/current" > "$path/version.txt"; chmod 0600 "$path/"*
+ printf '%s\n' "$path"
+}
+apply_candidate(){
+ local path rule previous next
+ check_config "$D/candidate.json" || fail 'Candidate rejected by sing-box.'
+ previous=$(runhelper rules "$S"); next=$(runhelper rules "$D/candidate.state")
+ while read -r rule; do
+  [[ -n $rule ]] || continue
+  if ! grep -Fxq "$rule" <<< "$previous"; then
+   if [[ $rule == */tcp ]]; then free_port t "${rule%/*}"; else free_port u "${rule%/*}"; fi
+   firewall "$rule"
+  fi
+ done <<< "$next"
+ path=$(backup); log "Previous configuration saved: $path"
+ mv -f "$D/candidate.state" "$S"; mv -f "$D/candidate.json" "$C"
+ if systemctl restart "$UNIT" && wait_active "$UNIT" && refresh; then log 'Configuration applied; obsolete firewall rules intentionally retained.'; return; fi
+ warn 'Change failed; restoring previous config.'
+ cp -p "$path/state.json" "$S"; cp -p "$path/config.json" "$C"
+ systemctl restart "$UNIT"; wait_active "$UNIT"; refresh
+ fail 'Change rolled back. Inspect logs.'
+}
+change(){
+ managed; local action=$1 p=${2:-} v=${3:-}
+ [[ $p == trojan || $p == hysteria2 || $p == anytls ]] || fail 'Invalid protocol.'
+ if [[ $action == port ]]; then port_ok "$v" || fail 'Invalid port.'; fi
+ runhelper candidate "$action" "$p" "$v"; apply_candidate
+}
+version_change(){
+ managed; local old v; old=$(basename "$(readlink "$BIN/current")")
+ v=$1; [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -x $BIN/versions/$v/sing-box ]] || fail 'Version unavailable.'
+ [[ $v != "$old" ]] || { log "Already running $v"; return; }
+ "$BIN/versions/$v/sing-box" check -c "$C" || fail 'Version incompatible with current config.'
+ backup >&2; activate "$v"
+ if systemctl restart "$UNIT" && wait_active "$UNIT"; then printf '%s\n' "$old" > "$D/previous-version"; log "Activated $v; previous $old"; return; fi
+ activate "$old"; systemctl restart "$UNIT"; wait_active "$UNIT"; fail "Version change failed; restored $old."
+}
+panel_info(){
+ managed; if [[ $(state panel) != True ]]; then echo 'Panel disabled.'; return; fi
+ printf 'Panel: https://%s:%s/\nUsername: admin\n' "$(state domain)" "$(state panel_port)"
+ if [[ -f $D/panel-login.txt ]]; then echo "Initial password: sudo cat $D/panel-login.txt"; else echo 'Password changed; reset with panel password if needed.'; fi
+}
+panel_cmd(){
+ managed; [[ $(state panel) == True ]] || fail 'Panel disabled at install; reinstall with ENABLE_PANEL=1 to enable.'
+ case ${1:-info} in
+  info) panel_info;;
+  refresh) refresh;;
+  password) htpasswd -B -C 10 "$N/htpasswd" admin; chown root:"$NGROUP" "$N/htpasswd"; chmod 0640 "$N/htpasswd"; rm -f "$D/panel-login.txt";;
+  start|stop) systemctl "$1" "$PANEL";;
+  *) fail 'panel info|refresh|password|start|stop';;
+ esac
+}
+subscription(){
+ managed; [[ $(state panel) == True ]] || fail 'Panel disabled.'
+ local action=${1:-info} tmp old=''; tmp=$(mktemp -d)
+ [[ ! -f $D/subscription.token ]] || cp -p "$D/subscription.token" "$tmp/token"
+ cp -p "$N/nginx.conf" "$tmp/nginx.conf"
+ case $action in
+  info) rm -rf "$tmp"; if [[ -s $D/subscription.token ]]; then printf 'https://%s:%s/sub/%s\n' "$(state domain)" "$(state panel_port)" "$(cat "$D/subscription.token")"; else echo 'Subscription disabled.'; fi; return;;
+  on) [[ -s $D/subscription.token ]] || openssl rand -hex 32 > "$D/subscription.token";;
+  rotate) openssl rand -hex 32 > "$D/subscription.token";;
+  off) rm -f "$D/subscription.token";;
+  *) rm -rf "$tmp"; fail 'subscription on|off|rotate|info';;
+ esac
+ # Test before reload; if it fails, restore previous routing and content.
+ if refresh && nginx_conf && { ! systemctl is-active --quiet "$PANEL" || systemctl reload "$PANEL"; }; then
+  [[ $action != off ]] || rm -f /var/www/sing-box-manager-subscription
+  rm -rf "$tmp"; log 'Subscription setting updated. Treat URL as a password.'; return
+ fi
+ rm -f "$D/subscription.token"; [[ ! -f $tmp/token ]] || cp -p "$tmp/token" "$D/subscription.token"
+ cp -p "$tmp/nginx.conf" "$N/nginx.conf"; refresh; if systemctl is-active --quiet "$PANEL"; then systemctl reload "$PANEL"; fi
+ rm -rf "$tmp"; fail 'Subscription change rolled back.'
+}
+cert_cmd(){
+ managed; local h; h=$(state domain)
+ case ${1:-info} in
+  info) certbot certificates --cert-name "$h";;
+  renew) certbot renew --cert-name "$h";;
+  test) certbot renew --cert-name "$h" --dry-run;;
+  *) fail 'cert info|renew|test';;
+ esac
+}
+renew_hook(){
+ managed; check_config
+ if systemctl is-active --quiet "$UNIT"; then systemctl restart "$UNIT"; wait_active "$UNIT"; fi
+ if [[ $(state panel) == True && -s $N/nginx.conf ]]; then
+  copy_panel_cert; /usr/sbin/nginx -t -c "$N/nginx.conf"
+  if systemctl is-active --quiet "$PANEL"; then systemctl reload "$PANEL"; fi
+ fi
+}
+status(){
+ managed; echo "OS: $ID $VERSION_ID / $ARCH"; "$BIN/current/sing-box" version || true
+ systemctl --no-pager status "$UNIT" || true
+ if [[ $(state panel) == True ]]; then systemctl --no-pager status "$PANEL" || true; fi
+ systemctl list-timers "$TIMER" --no-pager || true
+ sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc || true
+}
+doctor(){
+ managed; check_config; if [[ $(state panel) == True ]]; then /usr/sbin/nginx -t -c "$N/nginx.conf"; fi
+ ss -lntup; cert_cmd info; status
+}
+uninstall(){
+ [[ -f $D/managed ]] || fail 'No managed installation.'
+ local confirm; read -rp 'Remove managed services, config, panel and versions? Type REMOVE: ' confirm
+ [[ $confirm == REMOVE ]] || fail 'Cancelled.'
+ if [[ -s $S && -s $C && -L $BIN/current ]]; then backup >&2; fi
+ for u in "$TIMER" sing-box-manager-renew.service "$PANEL" "$UNIT"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
+ rm -f "/etc/systemd/system/$TIMER" /etc/systemd/system/sing-box-manager-renew.service "/etc/systemd/system/$PANEL" "/etc/systemd/system/$UNIT" "$HOOK" "$SYS" "$SELF" /var/www/sing-box-manager-subscription
+ rm -rf "$D" "$BIN" "$N" "$WEB"
+ systemctl daemon-reload
+ log 'Removed manager. Backups, certificates, dependencies, added firewall/SELinux rules and current live sysctl values intentionally retained.'
+}
+menu(){
+ cat <<'EOF'
+=== sing-box Manager v2.0 ===
+ 1 Install                 2 Status
+ 3 Start                   4 Stop
+ 5 Restart                 6 Live logs
+ 7 Client links/JSON       8 Update version
+ 9 Rollback version       10 Change proxy password
+11 Change port            12 Enable/disable protocol
+13 Panel info             14 Refresh panel
+15 Change panel password   16 Subscription management
+17 TLS certificate         18 TCP congestion algorithm
+19 Backup config           20 Restore config
+21 Diagnostics             22 Uninstall
+ 0 Exit
+EOF
+ local n p v; read -rp 'Select: ' n
+ case $n in
+ 1) install_all;; 2) status;; 3) dispatch start;; 4) dispatch stop;; 5) dispatch restart;; 6) dispatch logs;; 7) dispatch client;;
+ 8) read -rp 'Version (blank=latest): ' v; dispatch update "${v:-latest}";; 9) read -rp 'Version (blank=previous): ' v; dispatch rollback "$v";;
+ 10) read -rp 'Protocol (trojan/hysteria2/anytls): ' p; change password "$p";;
+ 11) read -rp 'Protocol: ' p; read -rp 'New port: ' v; change port "$p" "$v";;
+ 12) read -rp 'Protocol: ' p; read -rp 'on/off: ' v; change protocol "$p" "$v";;
+ 13) panel_cmd info;; 14) panel_cmd refresh;; 15) panel_cmd password;;
+ 16) read -rp 'on/off/rotate/info: ' v; subscription "$v";;
+ 17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
+ 18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
+ 19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
+ 21) doctor;; 22) uninstall;; 0) return;; *) fail 'Invalid option.';;
+ esac
+}
+dispatch(){
+ local cmd=${1:-menu}; shift || true
+ case $cmd in
+  menu) menu;; install) install_all "$@";; status) status;; doctor) doctor;;
+  start|stop|restart) managed; systemctl "$cmd" "$UNIT";;
+  logs) managed; journalctl -u "$UNIT" -f;;
+  client) managed; cat "$D/links.txt"; printf '\nJSON: %s/outbounds.json\n' "$D";;
+  update) managed; local v; v=$(fetch_version "${1:-latest}") || fail 'Download failed.'; version_change "$v";;
+  rollback) managed; local v=${1:-}; if [[ -z $v && -f $D/previous-version ]]; then v=$(cat "$D/previous-version"); fi; version_change "${v#v}";;
+  versions) managed; ls -1 "$BIN/versions"; echo "Current: $(readlink "$BIN/current")";;
+  password|port|protocol) change "$cmd" "$@";;
+  panel) panel_cmd "$@";; subscription) subscription "$@";; cert) cert_cmd "$@";;
+  congestion) managed; congestion "$@";; backup) backup;;
+  restore) managed; [[ -n ${1:-} && -s $1/state.json ]] || fail 'Specify backup directory.'; runhelper restore-candidate "$1"; apply_candidate;;
+  uninstall) uninstall;; _renew-hook) renew_hook;; help) usage;; *) usage; fail 'Unknown command.';;
+ esac
+}
+dispatch "$@"
