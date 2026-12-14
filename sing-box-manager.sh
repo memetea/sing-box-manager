@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.15 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.16 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.15
+MANAGER_VERSION=2.0.16
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -27,7 +27,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.15
+sing-box-manager v2.0.16
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
@@ -59,6 +59,10 @@ sing-box-manager v2.0.15
   profile open [minutes] | close | status (shared temporary HTTPS panel)
   traffic [NAME] | traffic status | traffic logs
     Best-effort native API v4 accounting; UTC days; bytes, not provider billing.
+  cdn setup | enable | disable | status | test | password NAME
+  cdn cert status|renew|import | cdn firewall on|refresh|off|status
+    Optional Trojan-WS via Cloudflare; default TCP 2053. No API token saved.
+    Configure Cloudflare Full (strict) and WebSockets in dashboard first.
   cert info|renew|test
   congestion [bbr|cubic]
   backup | restore <backup-directory> | uninstall
@@ -232,8 +236,27 @@ def check_accounts(s):
   assert not u.get('profile') or token,'Missing profile token'
  if 'accounting' in s:
   a=s['accounting']; assert a['port']==10085 and re.fullmatch(r'[a-f0-9]{64}',a['secret'])
+def cdn_passwords(s):
+ d=s.get('cdn')
+ if d is None: return
+ pw=d.setdefault('passwords',{})
+ for name in accounts(s):
+  if name not in pw: pw[name]=secrets.token_hex(24)
+
+def validate_cdn(s):
+ d=s.get('cdn')
+ if d is None: return
+ h=d['domain']; assert h!=s['domain'] and len(h)<=253 and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+',h) and all(len(x)<=63 for x in h.split('.')), 'Invalid or duplicate CDN domain'
+ assert type(d['enabled'])==bool and type(d['port'])==int and d['port'] in (443,2053,2083,2087,2096,8443), 'Unsupported Cloudflare HTTPS port'
+ assert d['port'] not in (s['ports']['trojan'],s['ports']['anytls'],s['panel_port'],10085), 'CDN TCP port reserved; choose a different port'
+ assert re.fullmatch(r'/[A-Za-z0-9_-]{1,80}',d['path'])
+ assert re.fullmatch(r'[a-f0-9]{32}',d['cert_id']) and d['cert_mode'] in ('origin-ca','import')
+ assert set(d['passwords'])==set(accounts(s))
+ vals=list(d['passwords'].values()); direct={p for u in accounts(s).values() for p in u['passwords'].values()}
+ assert all(re.fullmatch(r'[a-f0-9]{48}',p) and p not in direct for p in vals) and len(vals)==len(set(vals)), 'CDN credentials must be independent'
+
 def config(s):
- check_accounts(s)
+ check_accounts(s); validate_cdn(s)
  validate(s); h=s['domain']; tls={'enabled':True,'certificate_path':f'/etc/letsencrypt/live/{h}/fullchain.pem','key_path':f'/etc/letsencrypt/live/{h}/privkey.pem'}
  ins=[]
  for p in P:
@@ -241,6 +264,10 @@ def config(s):
   i={'type':p,'tag':p+'-in','listen':'0.0.0.0','listen_port':s['ports'][p],'users':[{'name':name,'password':u['passwords'][p]} for name,u in accounts(s).items() if u['enabled']],'tls':tls}
   if p=='hysteria2': i['ignore_client_bandwidth']=True
   ins.append(i)
+ d=s.get('cdn')
+ if d and d['enabled']:
+  prefix=D/'certs'/d['cert_id']
+  ins.append({'type':'trojan','tag':'trojan-ws-cdn-in','listen':'0.0.0.0','listen_port':d['port'],'users':[{'name':n,'password':d['passwords'][n]} for n,u in accounts(s).items() if u['enabled']], 'tls':{'enabled':True,'certificate_path':str(prefix)+'.pem','key_path':str(prefix)+'.key','alpn':['http/1.1']},'transport':{'type':'ws','path':d['path']}})
  result={'log':{'level':'warn','timestamp':True},'inbounds':ins,'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}}
  if 'accounting' in s:
   result['services']=[{'type':'api','tag':'manager-api','listen':'127.0.0.1','listen_port':s['accounting']['port'],'secret':s['accounting']['secret'],'dashboard':False}]
@@ -251,8 +278,9 @@ LEGACY_PROFILES=tuple(stem+suffix+'.json' for stem,mode in PROFILE_MODES for suf
 def full_client(s,entries,mode,remote_ipv6):
  # Client target: sing-box 1.14+; domestic IPv4, remote dual stack when VPS supports it.
  # Keep proxy bootstrap independent from the proxy itself. No plaintext DNS fallback.
- nodes=[dict(o,tag=names[o['type']],domain_resolver={'server':'domestic-doh','strategy':'ipv4_only'}) for name,o,uri in entries]
+ nodes=[dict(o,tag=('Trojan-WS-CDN' if o['tag']=='trojan-ws-cdn-out' else names[o['type']]),domain_resolver={'server':'domestic-doh','strategy':'ipv4_only'}) for name,o,uri in entries]
  tags=[x['tag'] for x in nodes]
+ bootstrap=list(dict.fromkeys([s['domain']]+[o['server'] for o in nodes]))
  assert tags and len(set(tags))==len(tags)
  assert mode in ('combined','tun','mixed')
  domestic_resolver={'server':'domestic-doh','strategy':'ipv4_only'}
@@ -272,7 +300,7 @@ def full_client(s,entries,mode,remote_ipv6):
  def dns_match(server,**kw): return dict(kw,action='route',server=server)
  def empty_aaaa(**kw): return dict(kw,query_type=['AAAA'],action='predefined',rcode='NOERROR')
  # Bootstrap is IPv4 in every mode. Direct never offers public IPv6; Global follows VPS capability.
- aaaa_rules=([empty_aaaa(domain=[s['domain']]),empty_aaaa(clash_mode='Direct'),
+ aaaa_rules=([empty_aaaa(domain=bootstrap),empty_aaaa(clash_mode='Direct'),
               empty_aaaa(clash_mode='Rule',domain_suffix=['.cn']),
               empty_aaaa(clash_mode='Rule',rule_set='cn-domain')]
              if remote_ipv6 else [empty_aaaa()])
@@ -295,7 +323,7 @@ def full_client(s,entries,mode,remote_ipv6):
     {'type':'https','tag':'remote-doh','server':'1.1.1.1','server_port':443,'path':'/dns-query','tls':{'enabled':True,'server_name':'cloudflare-dns.com'},'detour':'Proxy'}],
    'rules':[{'rule_set':'ads','action':'reject'},
     *aaaa_rules,
-    dns_match('domestic-doh',domain=[s['domain']]),
+    dns_match('domestic-doh',domain=bootstrap),
     dns_match('domestic-doh',clash_mode='Direct'),
     dns_match('remote-doh',clash_mode='Global'),
     dns_match('domestic-doh',clash_mode='Rule',domain_suffix=['.cn']),
@@ -332,11 +360,14 @@ def full_client(s,entries,mode,remote_ipv6):
 def user_entries(s,c,username):
  h=s['domain']; entries=[]
  for i in c['inbounds']:
-  p=i['type']; port=i['listen_port']; matches=[u for u in i['users'] if u['name']==username]
+  p=i['type']; port=i['listen_port']; h=s['cdn']['domain'] if i['tag']=='trojan-ws-cdn-in' else s['domain']; matches=[u for u in i['users'] if u['name']==username]
   assert len(matches)==1,'User missing from actual server config'
   password=matches[0]['password']; name=names[p]+'-'+h
   o={'type':p,'tag':p+'-out','server':h,'server_port':port,'password':password,'tls':{'enabled':True,'server_name':h,'insecure':False}}
   q={'sni':h,'insecure':'0'} if p!='trojan' else {'sni':h,'security':'tls','allowInsecure':'0'}
+  if i['tag']=='trojan-ws-cdn-in':
+   name='Trojan-WS-CDN-'+h; o['tag']='trojan-ws-cdn-out'; o['transport']=dict(i['transport']); o['tls']['alpn']=['http/1.1']
+   q.update({'type':'ws','host':h,'path':i['transport']['path']})
   path='/' if p!='trojan' else ''
   uri=f'{p}://{quote(password,safe="")}@{h}:{port}{path}?{urlencode(q)}#{quote(name)}'
   entries.append((name,o,uri))
@@ -413,7 +444,9 @@ elif cmd=='account-candidate':
    ac[name]={'enabled':True,'passwords':{p:secrets.token_hex(24) for p in P},'profile':True,'token':secrets.token_hex(32)}
   elif action in ('disable','enable','password'):
    assert name!='user' and name in ac,'Use legacy password command for user; named user required'
-   if action=='password': ac[name]['passwords']={p:secrets.token_hex(24) for p in P}
+   if action=='password':
+    ac[name]['passwords']={p:secrets.token_hex(24) for p in P}
+    if 'cdn' in s: s['cdn']['passwords'][name]=secrets.token_hex(24)
    else: ac[name]['enabled']=action=='enable'
   elif action in ('on','off','rotate','revoke'):
    if name=='user': u=s.setdefault('legacy_profile',{})
@@ -425,7 +458,7 @@ elif cmd=='account-candidate':
    elif action=='rotate': u['token']=secrets.token_hex(32); u['profile']=True
    else: u['token']=secrets.token_hex(32); u['profile']=False
   else: raise ValueError(action)
- c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
+ cdn_passwords(s); c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
 elif cmd=='account-info':
  s=read(S); assert 'accounting' in s,'Run user init first'
  ac=accounts(s); action=args[0]; name=args[1] if len(args)>1 else 'user'
@@ -444,18 +477,33 @@ elif cmd=='candidate':
   assert value in ('random','custom')
   password=os.fdopen(3).read().removesuffix('\n') if value=='custom' else secrets.token_hex(24)
   for target in (P if p=='all' else (p,)): s['passwords'][target]=password
+  if p=='all' and 'cdn' in s: s['cdn']['passwords']['user']=secrets.token_hex(24)
  elif action=='protocol':
   assert value in ('on','off'); s['enabled']=[x for x in P if (x==p and value=='on') or (x!=p and x in s['enabled'])]
+ else: raise ValueError(action)
+ c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
+elif cmd=='cdn-candidate':
+ s=read(S); action=args[0]
+ if action=='setup':
+  assert 'cdn' not in s,'CDN already configured; use enable/disable or cert renew/import'
+  h,port,cert_id,mode=args[1:]; s['cdn']={'enabled':True,'domain':h,'port':int(port),'path':'/ws','cert_id':cert_id,'cert_mode':mode,'passwords':{}}
+  cdn_passwords(s)
+ elif action in ('enable','disable'): s['cdn']['enabled']=action=='enable'
+ elif action=='cert': s['cdn'].update(cert_id=args[1],cert_mode=args[2])
+ elif action=='password':
+  assert args[1] in accounts(s),'Unknown user'; s['cdn']['passwords'][args[1]]=secrets.token_hex(24)
  else: raise ValueError(action)
  c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
 elif cmd=='restore-candidate':
  s=read(pathlib.Path(args[0])/'state.json'); old=read(S)
  assert all(s[k]==old[k] for k in ('domain','email','panel','panel_port')), 'Restore only to same domain and panel settings'
  assert 'accounting' not in old or 'accounting' in s, 'Cannot restore pre-multi-user backup with accounting enabled'
+ assert 'cdn' not in old or ('cdn' in s and all(s['cdn'][k]==old['cdn'][k] for k in ('domain','port'))), 'Restore requires same CDN domain/port; old pre-CDN backups cannot overwrite CDN state'
  c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
 elif cmd=='rules':
  s=read(pathlib.Path(args[0])); validate(s)
  for p in s['enabled']: print(str(s['ports'][p])+('/udp' if p=='hysteria2' else '/tcp'))
+ if s.get('cdn',{}).get('enabled'): print(str(s['cdn']['port'])+'/tcp')
 elif cmd=='refresh':
  s=read(S); h=s['domain']; validate(s); c=read(C); entries=[]
  assert len(args)==4 and args[1] in ('auto','on','off') and args[2] in ('0','1')
@@ -475,7 +523,7 @@ elif cmd=='refresh':
   svg=subprocess.run(['qrencode','-t','SVG','-o','-','-l','M','-m','4'],input=uri.encode(),stdout=subprocess.PIPE,check=True).stdout
   assert b'<svg' in svg
   img='data:image/svg+xml;base64,'+base64.b64encode(svg).decode()
-  cards.append(f'''<article><h2>{e(name)}</h2><img class="qr" src="{img}" alt="节点二维码"><p>{'UDP' if o['type']=='hysteria2' else 'TCP'} · {o['server_port']} · TLS 验证开启</p><p>服务器 / SNI：{e(h)}</p><label>密码<input id="p{n}" type="password" readonly value="{e(o['password'],quote=True)}"></label><button data-toggle="p{n}">显示/隐藏</button><button data-copy="p{n}">复制密码</button><label>节点链接<textarea id="u{n}" readonly rows="4">{e(uri)}</textarea></label><button data-copy="u{n}">复制链接</button> <a href="{e(uri,quote=True)}">打开客户端</a></article>''')
+  cards.append(f'''<article><h2>{e(name)}</h2><img class="qr" src="{img}" alt="节点二维码"><p>{'UDP' if o['type']=='hysteria2' else 'TCP'} · {o['server_port']} · TLS 验证开启</p><p>服务器 / SNI：{e(o["server"])}</p><label>密码<input id="p{n}" type="password" readonly value="{e(o['password'],quote=True)}"></label><button data-toggle="p{n}">显示/隐藏</button><button data-copy="p{n}">复制密码</button><label>节点链接<textarea id="u{n}" readonly rows="4">{e(uri)}</textarea></label><button data-copy="u{n}">复制链接</button> <a href="{e(uri,quote=True)}">打开客户端</a></article>''')
  token=(D/'subscription.token').read_text().strip() if (D/'subscription.token').exists() else ''
  sub=f'<p>订阅地址（相当于密码，请勿分享）</p><textarea id="sub" readonly>https://{e(h)}:{s["panel_port"]}/sub/{e(token)}</textarea><button data-copy="sub">复制订阅</button>' if token else ''
  page='''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box 配置</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head><body><main><h1>sing-box 客户端配置</h1><p>使用 Shadowrocket 扫码或手动导入。请勿分享二维码或链接。</p><div class="downloads"><h2>选择客户端配置</h2><p>目标内核 1.14+，兼顾 1.15+。按设备与使用习惯选择一种配置即可，不需要同时运行多份配置。</p>
@@ -485,7 +533,7 @@ elif cmd=='refresh':
 <tr><th scope="row">纯 Mixed<small>ZeroOmega / 开发工具</small></th><td>—</td><td>支持</td><td>支持</td><td><a href="/client-mixed.json" download>下载 JSON</a></td></tr>
 </tbody></table></div><p><a href="/outbounds.json" download>下载 outbounds.json</a>（仅节点片段，供合并到已有配置，不是完整可运行配置）。</p>
 <div class="notes"><h3>国内 IPv4 / 国外自适应 DNS</h3><p><strong>当前国外策略：'''+('IPv4 + IPv6（双栈）' if remote_ipv6 else '仅 IPv4')+'''</strong>；模式：'''+e(ipv6_mode)+'''；依据：'''+e(ipv6_reason)+'''。配置生成时间（UTC）：'''+e(policy['generated_at'])+'''。</p><p>Rule 模式下国内域名仅解析 IPv4，国外域名通过代理解析；Global 模式下国内外业务域名均通过代理解析；Direct 模式下业务域名使用国内 DoH，仅解析 IPv4。VPS 自身域名始终使用直连加密 DNS 并仅解析 IPv4。VPS 的 IPv6 HTTPS 检测成功时，代理流量允许 IPv6；否则全部 AAAA 查询返回空结果，并拒绝公网 IPv6 目标。国内 IPv6 直连仍受限制。TUN 保持双栈接管，私有 IP 保持直连。</p><p>检测仅代表生成时的连通性，不能保证所有 IPv6 目标均可达。手动 on/off 可覆盖检测。网络变化后执行 <code>sing-box-manager client refresh</code>，重新下载并导入。应用缓存、内置 DoH、HTTPS/SVCB 地址提示及未被接管的流量不一定受 DNS 规则控制。</p></div>
-<div class="notes"><h3>SFM 路由模式（Mode）与代理协议（Proxy）</h3><p>在支持模式选择器的客户端 Dashboard 中切换 Rule / Global / Direct（新配置默认 Rule）。Mode 决定流量如何转发；Proxy 独立选择 Auto / Trojan / Hysteria2 / AnyTLS（取决于已启用节点）。无需开放 Clash API HTTP 端口。</p><div class="table-scroll" tabindex="0" role="region" aria-label="路由模式对比"><table><thead><tr><th scope="col">模式</th><th scope="col">TUN / 7891</th><th scope="col">7892</th><th scope="col">业务 DNS</th></tr></thead><tbody><tr><th scope="row">Rule（默认）</th><td>国内直连，国外代理</td><td>公网代理</td><td>国内 DoH / 代理 DoH 分流</td></tr><tr><th scope="row">Global</th><td>公网代理</td><td>公网代理</td><td>代理 DoH</td></tr><tr><th scope="row">Direct</th><td>公网直连</td><td>公网直连</td><td>国内 DoH，仅 IPv4</td></tr></tbody></table></div><p>所有模式保留广告过滤、私有 IP 直连、DNS 接管和 IPv6 保护。切换模式不会关闭 TUN；Direct 仍由 sing-box 处理，规则下载、测速等内部请求仍可能经过 VPS。已有连接和 DNS 缓存可能需要重新建立或刷新。</p></div><div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；默认 Rule 模式下国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。Rule 模式国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析；Global / Direct 模式按上表执行。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：Rule 模式自动分流（国内直连、国外代理）。<br><code>7892</code>：Rule 模式公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理、已识别的私有 IP 及 VPS 不支持 IPv6 时的公网 IPv6 拒绝规则例外。Rule 模式 DNS 仍使用共同分流规则。Global 或 Direct 模式优先于端口规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+account_section(s)+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
+<div class="notes"><h3>SFM 路由模式（Mode）与代理协议（Proxy）</h3><p>在支持模式选择器的客户端 Dashboard 中切换 Rule / Global / Direct（新配置默认 Rule）。Mode 决定流量如何转发；Proxy 独立选择 Auto / Trojan / Hysteria2 / AnyTLS / Trojan-WS-CDN（取决于已启用节点）。无需开放 Clash API HTTP 端口。</p><div class="table-scroll" tabindex="0" role="region" aria-label="路由模式对比"><table><thead><tr><th scope="col">模式</th><th scope="col">TUN / 7891</th><th scope="col">7892</th><th scope="col">业务 DNS</th></tr></thead><tbody><tr><th scope="row">Rule（默认）</th><td>国内直连，国外代理</td><td>公网代理</td><td>国内 DoH / 代理 DoH 分流</td></tr><tr><th scope="row">Global</th><td>公网代理</td><td>公网代理</td><td>代理 DoH</td></tr><tr><th scope="row">Direct</th><td>公网直连</td><td>公网直连</td><td>国内 DoH，仅 IPv4</td></tr></tbody></table></div><p>所有模式保留广告过滤、私有 IP 直连、DNS 接管和 IPv6 保护。切换模式不会关闭 TUN；Direct 仍由 sing-box 处理，规则下载、测速等内部请求仍可能经过 VPS。已有连接和 DNS 缓存可能需要重新建立或刷新。</p></div><div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；默认 Rule 模式下国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。Rule 模式国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析；Global / Direct 模式按上表执行。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：Rule 模式自动分流（国内直连、国外代理）。<br><code>7892</code>：Rule 模式公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理、已识别的私有 IP 及 VPS 不支持 IPv6 时的公网 IPv6 拒绝规则例外。Rule 模式 DNS 仍使用共同分流规则。Global 或 Direct 模式优先于端口规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+account_section(s)+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
  css='''*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182438;font:15px/1.6 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:24px}article{background:white;border:1px solid #dce2e9;border-radius:12px;padding:18px;min-width:0}h2{font-size:20px;overflow-wrap:anywhere}.qr{display:block;width:208px;max-width:100%;margin:auto}input,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;overflow-wrap:anywhere}button{padding:7px 10px;margin:5px 5px 8px 0;background:#245579;color:white;border:0;border-radius:5px;cursor:pointer}a{color:#245579}.downloads{background:#fff;border:1px solid #dce2e9;border-radius:12px;padding:18px}.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:left;padding:10px;border-bottom:1px solid #dce2e9;vertical-align:top}thead{background:#eef3f8}th small{display:block;color:#65758a;font-weight:400}.notes h3{margin-bottom:4px}code{background:#eef3f8;padding:2px 4px;border-radius:4px}footer{margin-top:24px;color:#65758a}'''
  js='''document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.copy||b.dataset.toggle;if(!id)return;const el=document.getElementById(id);if(b.dataset.toggle){el.type=el.type==='password'?'text':'password';return}try{await navigator.clipboard.writeText(el.value);document.getElementById('status').textContent='已复制'}catch{document.getElementById('status').textContent='请手动复制'}});'''
  for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out),*profiles.items()]: put(W/name,data,0o640,gid)
@@ -831,7 +879,8 @@ EOF
 backup(){
  managed; install -d -m 0700 "$BACK"
  local path; path=$(mktemp -d "$BACK/$(date +%Y%m%d-%H%M%S)-XXXXXX")
- cp -p "$S" "$C" "$path/"; [[ ! -f $D/client-ipv6.mode ]] || cp -p "$D/client-ipv6.mode" "$path/"; readlink "$BIN/current" > "$path/version.txt"; chmod 0600 "$path/"*
+ if [[ -d $D/certs ]]; then cp -a "$D/certs" "$path/"; fi
+ cp -p "$S" "$C" "$path/"; [[ ! -f $D/client-ipv6.mode ]] || cp -p "$D/client-ipv6.mode" "$path/"; readlink "$BIN/current" > "$path/version.txt"; find "$path" -type f -exec chmod 0600 {} +
  printf '%s\n' "$path"
 }
 apply_candidate(){
@@ -1020,6 +1069,7 @@ def ingest(db,stream,raw):
             if 3 in event:
                 c=dict(fields(event[3])); user=textval(c.get(10,b'')) or '(unattributed)'; proto=textval(c.get(3,b'')) or '(unknown)'
                 if proto not in ('trojan','hysteria2','anytls'): continue
+                if proto=='trojan' and textval(c.get(2,b''))=='trojan-ws-cdn-in': proto='trojan-ws-cdn'
                 up,down=c.get(16,0),c.get(17,0)
                 closed=bool(c.get(13,0) or typ==2)
                 if not closed: stream[cid]=(user,proto,up,down)
@@ -1178,6 +1228,211 @@ traffic_cmd(){
   *) [[ $# -le 1 ]] || fail 'traffic [NAME]|status|logs'; /usr/bin/python3 "$BIN/traffic.py" report "$@";;
  esac
 }
+# Optional Cloudflare transport. API credentials are passed on FD 3 only, never persisted.
+cdn_configured(){ python3 -c 'import json,sys; sys.exit(0 if "cdn" in json.load(open(sys.argv[1])) else 1)' "$S"; }
+cdn_value(){ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cdn"][sys.argv[2]])' "$S" "$1"; }
+cdn_tool(){ python3 - "$D" "$@" <<'PYCDN'
+import base64, hashlib, ipaddress, json, os, pathlib, re, secrets, socket, ssl, subprocess, sys, tempfile
+import urllib.request, urllib.parse, urllib.error
+D=pathlib.Path(sys.argv[1]); action,*args=sys.argv[2:]
+s=json.loads((D/'state.json').read_text()); cdn=s.get('cdn')
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs): return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+def api(method,path,token,body=None):
+ req=urllib.request.Request('https://api.cloudflare.com/client/v4'+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method=method)
+ try:
+  with opener.open(req,timeout=35) as r: data=json.load(r)
+ except urllib.error.HTTPError as e:
+  # Report only error codes, never dump credentials or response content.
+  try: codes=[x.get('code') for x in json.load(e).get('errors',[])]
+  except Exception: codes=[]
+  raise SystemExit(f'Cloudflare API HTTP {e.code}; error codes: {codes}')
+ if not data.get('success'): raise SystemExit('Cloudflare API failed; codes: '+str([x.get('code') for x in data.get('errors',[])]))
+ return data['result']
+def run(*a): return subprocess.check_output(a,stderr=subprocess.DEVNULL)
+def valid_host(h):
+ return len(h)<=253 and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+',h) and all(len(x)<=63 for x in h.split('.'))
+def validate_cert(cert,key,h):
+ assert b'does match certificate' in run('openssl','x509','-in',str(cert),'-noout','-checkhost',h), 'Certificate hostname mismatch'
+ run('openssl','x509','-in',str(cert),'-noout','-checkend','86400')
+ certpub=run('openssl','x509','-in',str(cert),'-pubkey','-noout')
+ keypub=run('openssl','pkey','-in',str(key),'-passin','pass:','-pubout')
+ assert certpub==keypub,'Certificate/private key mismatch'
+if action=='preflight':
+ h,port=args; assert valid_host(h) and h!=s['domain'],'Invalid or duplicate CDN hostname'
+ assert port in ('443','2053','2083','2087','2096','8443'),'Unsupported Cloudflare HTTPS port'
+ assert int(port) not in (s['ports']['trojan'],s['ports']['anytls'],s['panel_port'],10085),'CDN TCP port collision'
+elif action=='issue':
+ h,mode,validity,zone,origin,certsrc,keysrc=args
+ assert valid_host(h) and h!=s['domain']
+ assert mode in ('origin-ca','import')
+ token=os.fdopen(3).read().strip(); record=None; payload=None
+ if mode=='origin-ca' or zone: assert token and re.fullmatch(r'[A-Za-z0-9_.-]{10,512}',token),'Missing or invalid API token'
+ if zone:
+  assert re.fullmatch(r'[a-fA-F0-9]{32}',zone),'Invalid Zone ID'
+  ip=ipaddress.IPv4Address(origin); assert ip.is_global,'Use public VPS IPv4'
+  path='/zones/'+zone+'/dns_records?'+urllib.parse.urlencode({'name':h,'per_page':100})
+  records=api('GET',path,token)
+  existing=[r for r in records if r.get('name','').lower()==h and r.get('type') in ('A','AAAA','CNAME')]
+  if existing:
+   assert len(existing)==1 and existing[0]['type']=='A' and existing[0]['content']==str(ip) and existing[0]['proxied'], 'Existing DNS record differs; change it manually (not overwritten)'
+  else: payload={'type':'A','name':h,'content':str(ip),'ttl':1,'proxied':True}
+ dest=D/'certs'; dest.mkdir(mode=0o700,exist_ok=True); dest.chmod(0o700)
+ with tempfile.TemporaryDirectory(prefix='.issue-',dir=dest) as td:
+  t=pathlib.Path(td); key=t/'key.pem'; cert=t/'cert.pem'; csr=t/'request.pem'
+  if mode=='origin-ca':
+   assert int(validity) in (7,30,90,365,730,1095,5475)
+   subprocess.run(['openssl','req','-new','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(csr),'-subj','/CN='+h,'-addext','subjectAltName=DNS:'+h],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+   result=api('POST','/certificates',token,{'csr':csr.read_text(),'hostnames':[h],'request_type':'origin-rsa','requested_validity':int(validity)})
+   cert.write_text(result['certificate'].strip()+'\n')
+  else:
+   for source,target in ((certsrc,cert),(keysrc,key)):
+    src=pathlib.Path(source); assert src.is_file() and src.stat().st_size<=1024*1024,'Invalid PEM file'
+    target.write_bytes(src.read_bytes())
+  validate_cert(cert,key,h)
+  if payload:
+   api('POST','/zones/'+zone+'/dns_records',token,payload)
+   print('Created proxied DNS A record; retained if local setup fails.',file=sys.stderr)
+  cid=secrets.token_hex(16)
+  for f,ext in ((cert,'.pem'),(key,'.key')):
+   f.chmod(0o600); os.replace(f,dest/(cid+ext))
+  print(cid)
+elif action=='cert-status':
+ prefix=D/'certs'/cdn['cert_id']; validate_cert(str(prefix)+'.pem',str(prefix)+'.key',cdn['domain'])
+ subprocess.run(['openssl','x509','-in',str(prefix)+'.pem','-noout','-subject','-issuer','-dates','-ext','subjectAltName'],check=True)
+elif action=='test':
+ h=cdn['domain']; port=cdn['port']; path=cdn['path']; key=base64.b64encode(os.urandom(16)).decode()
+ ctx=ssl.create_default_context(); ctx.set_alpn_protocols(['http/1.1'])
+ with socket.create_connection((h,port),timeout=12) as conn:
+  with ctx.wrap_socket(conn,server_hostname=h) as sock:
+   sock.settimeout(15); sock.sendall((f'GET {path} HTTP/1.1\r\nHost: {h}:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n').encode())
+   buf=b''
+   while b'\r\n\r\n' not in buf and len(buf)<65536:
+    b=sock.recv(4096)
+    if not b: break
+    buf+=b
+   lines=buf.split(b'\r\n\r\n',1)[0].decode('latin1').split('\r\n'); print(lines[0]); headers={k.lower():v.strip() for k,v in (l.split(':',1) for l in lines[1:] if ':' in l)}
+   expected=base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+   assert len(lines[0].split())>=2 and lines[0].split()[1]=='101' and headers.get('sec-websocket-accept')==expected,'WebSocket handshake failed'
+   assert headers.get('cf-ray'),'No Cloudflare response header; check proxied DNS'
+   print('Cloudflare TLS and WebSocket handshake passed (not a proxy/throughput test).')
+elif action=='firewall-rules':
+ port=cdn['port']; ranges=[]
+ for fam in (4,6):
+  with opener.open('https://www.cloudflare.com/ips-v'+str(fam),timeout=20) as response: raw=response.read(65536).decode()
+  nets=[ipaddress.ip_network(x.strip(),strict=True) for x in raw.splitlines() if x.strip()]
+  assert 2<=len(nets)<=100 and all(n.version==fam and n.is_global and n.prefixlen>0 for n in nets),'Invalid Cloudflare IP list'
+  ranges.append(', '.join(map(str,nets)))
+ print('add table inet sbm_cdn_guard\ndelete table inet sbm_cdn_guard')
+ print('table inet sbm_cdn_guard {')
+ print(' set cf4 { type ipv4_addr; flags interval; elements = { '+ranges[0]+' } }')
+ print(' set cf6 { type ipv6_addr; flags interval; elements = { '+ranges[1]+' } }')
+ print(' chain ingress { type filter hook input priority -10; policy accept;')
+ print(f'  tcp dport {port} ip saddr @cf4 return\n  tcp dport {port} ip6 saddr @cf6 return\n  tcp dport {port} drop\n }}\n}}')
+else: raise SystemExit('Unknown CDN tool operation')
+PYCDN
+}
+cdn_cert_issue(){
+ local domain=$1 mode=${2:-} dns=${3:-no} token='' validity=5475 zone='' ip='' cert='' key='' cid choice
+ if [[ -z $mode ]]; then
+  read -rp 'Certificate: 1=automatic Origin CA, 2=import Origin CA or public PEM [1]: ' choice
+  case ${choice:-1} in 1) mode=origin-ca;; 2) mode=import;; *) fail 'Invalid certificate mode';; esac
+ fi
+ if [[ $mode == origin-ca ]]; then
+  read -rp 'Validity in days (7/30/90/365/730/1095/5475) [5475]: ' validity
+  validity=${validity:-5475}; [[ $validity =~ ^(7|30|90|365|730|1095|5475)$ ]] || fail 'Invalid validity'
+ else
+  read -rp 'Certificate/full chain PEM file: ' cert; read -rp 'Unencrypted private key PEM file: ' key
+  [[ -n $cert && -n $key ]] || fail 'Specify both files'
+ fi
+ if [[ $dns == ask ]]; then
+  read -rp 'Create proxied A record automatically if absent? [Y/n]: ' choice
+  case ${choice,,} in ''|y|yes) read -rp 'Cloudflare Zone ID (dashboard Overview): ' zone; read -rp 'VPS public IPv4: ' ip; [[ -n $zone && -n $ip ]] || fail 'Zone ID and IPv4 required';; n|no) :;; *) fail 'Invalid choice';; esac
+ fi
+ if [[ $mode == origin-ca || -n $zone ]]; then
+  read -rsp 'Cloudflare API Token (not saved): ' token; echo >&2
+  [[ -n $token ]] || fail 'API Token required'
+ fi
+ cid=$(cdn_tool issue "$domain" "$mode" "$validity" "$zone" "$ip" "$cert" "$key" 3<<<"$token") || fail 'Certificate/DNS operation failed. If issued remotely, review Cloudflare dashboard.'
+ unset token
+ [[ $cid =~ ^[a-f0-9]{32}$ ]] || fail 'Invalid certificate reference'
+ printf '%s %s\n' "$cid" "$mode"
+}
+cdn_firewall(){
+ local action=${1:-status} service=sing-box-manager-cdn-firewall.service unit=/etc/systemd/system/sing-box-manager-cdn-firewall.service nft stage
+ case $action in
+  status) if command -v nft >/dev/null; then nft list table inet sbm_cdn_guard || true; else echo 'nft not installed'; fi; systemctl is-enabled "$service" 2>/dev/null || true;;
+  off) if [[ -f $unit ]]; then systemctl disable --now "$service"; rm -f "$unit" "$D/cdn-firewall.nft"; systemctl daemon-reload; fi; if command -v nft >/dev/null && nft list table inet sbm_cdn_guard >/dev/null 2>&1; then nft delete table inet sbm_cdn_guard; fi;;
+  on|refresh)
+   cdn_configured || fail 'Run cdn setup first.'
+   nft=$(command -v nft) || fail 'Install nftables package first; no firewall changes made.'
+   stage=$(mktemp "$D/.cdn-firewall-XXXXXX")
+   if ! cdn_tool firewall-rules > "$stage" || ! "$nft" -c -f "$stage" || ! "$nft" -f "$stage"; then rm -f "$stage"; fail 'Cloudflare IP guard update failed; existing rules retained.'; fi
+   mv -f "$stage" "$D/cdn-firewall.nft"
+   cat > "$unit" <<UNITCF
+[Unit]
+Description=sing-box Manager optional Cloudflare origin IP guard
+After=network-pre.target nftables.service firewalld.service ufw.service
+Before=$UNIT
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$nft -f $D/cdn-firewall.nft
+ExecStop=-$nft delete table inet sbm_cdn_guard
+[Install]
+WantedBy=multi-user.target
+UNITCF
+   systemctl daemon-reload; systemctl enable --now "$service"
+   log 'Cloudflare source IP guard installed for CDN TCP port only. Recheck after firewall reload; run cdn firewall refresh periodically.'
+   warn 'IP allowlist is not zone-specific authentication; existing/provider firewalls must also allow the port.';;
+  *) fail 'cdn firewall on|refresh|off|status';;
+ esac
+}
+cdn_cmd(){
+ managed; local action=${1:-status} domain port issued cid mode choice
+ case $action in
+  setup)
+   [[ $# == 1 ]] || fail 'Usage: cdn setup'
+   ! cdn_configured || fail 'CDN already configured. Use cdn enable/disable or cdn cert renew/import.'
+   read -rp 'Dedicated Cloudflare CDN hostname (not direct hostname): ' domain; domain=${domain,,}
+   read -rp 'HTTPS port [2053]: ' port; port=${port:-2053}
+   cdn_tool preflight "$domain" "$port"; free_port t "$port"
+   echo 'Set Cloudflare SSL/TLS to Full (strict), enable WebSockets, and ensure edge certificate covers this hostname. No zone-wide settings will be changed.'
+   read -rp 'Continue with this hostname? [y/N]: ' choice; [[ ${choice,,} == y || ${choice,,} == yes ]] || fail 'Cancelled.'
+   if accounting_enabled; then install_collector; fi
+   issued=$(cdn_cert_issue "$domain" '' ask); read -r cid mode <<< "$issued"
+   runhelper cdn-candidate setup "$domain" "$port" "$cid" "$mode"; apply_candidate
+   if accounting_enabled; then systemctl restart "$TRAFFIC" || warn 'Collector restart failed; run user init.'; fi
+   log 'CDN added; old subscription tokens unchanged. Run cdn test and refresh client subscription. Optional: cdn firewall on.';;
+  enable|disable)
+   cdn_configured || fail 'Run cdn setup first.'
+   if [[ $action == enable ]] && accounting_enabled; then install_collector; fi
+   runhelper cdn-candidate "$action"; apply_candidate
+   if [[ $action == enable ]] && accounting_enabled; then systemctl restart "$TRAFFIC" || warn 'Collector restart failed; run user init.'; fi;;
+  password)
+   cdn_configured || fail 'Run cdn setup first.'; [[ $# == 2 ]] || fail 'cdn password NAME'
+   runhelper cdn-candidate password "$2"; apply_candidate;;
+  status|info)
+   if ! cdn_configured; then echo 'CDN not configured.'; return; fi
+   printf 'Domain: %s\nPort: %s\nEnabled: %s\nCertificate: %s\n' "$(cdn_value domain)" "$(cdn_value port)" "$(cdn_value enabled)" "$(cdn_value cert_mode)"
+   cdn_tool cert-status;;
+  test) cdn_configured || fail 'Run cdn setup first.'; [[ $(cdn_value enabled) == True ]] || fail 'CDN disabled.'; cdn_tool test;;
+  cert)
+   cdn_configured || fail 'Run cdn setup first.'
+   case ${2:-status} in
+    status) cdn_tool cert-status;;
+    renew|import)
+     mode=origin-ca; [[ $2 != import ]] || mode=import
+     issued=$(cdn_cert_issue "$(cdn_value domain)" "$mode" no); read -r cid mode <<< "$issued"
+     runhelper cdn-candidate cert "$cid" "$mode"; apply_candidate;;
+    *) fail 'cdn cert status|renew|import';;
+   esac;;
+  firewall) cdn_firewall "${2:-status}";;
+  *) fail 'cdn setup|enable|disable|status|test|password NAME|cert|firewall';;
+ esac
+}
+
 cert_cmd(){
  managed; local h; h=$(state domain)
  case ${1:-info} in
@@ -1211,6 +1466,7 @@ uninstall(){
  local confirm; read -rp 'Remove managed services, config, panel and versions? Type REMOVE: ' confirm
  [[ $confirm == REMOVE ]] || fail 'Cancelled.'
  if [[ -s $S && -s $C && -L $BIN/current ]]; then backup >&2; fi
+ cdn_firewall off
  for u in "$TRAFFIC" "$TIMER" sing-box-manager-renew.service "$PANEL" "$UNIT"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
  rm -f "$PANEL_DROPIN"; rmdir "$(dirname "$PANEL_DROPIN")" 2>/dev/null || true
  rm -f "/etc/systemd/system/$TIMER" /etc/systemd/system/sing-box-manager-renew.service "/etc/systemd/system/$PANEL" "/etc/systemd/system/$UNIT" "$HOOK" "$SYS" "$SELF" /var/www/sing-box-manager-subscription
@@ -1282,6 +1538,9 @@ manager_self_change() (
  esac
  manager_file_check "$stage" || fail 'Candidate failed manager header, size or Bash syntax validation; installed manager unchanged.'
  newver=$(manager_file_version "$stage")
+ if [[ $action == self-rollback && -s $S ]] && cdn_configured; then
+  [[ $(printf '%s\n' 2.0.16 "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Cannot roll back to manager without CDN state support.'
+ fi
  if [[ $action == self-rollback && -s $S ]] && accounting_enabled; then
   [[ $(printf '%s\n' 2.0.14 "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Cannot roll back to a manager that does not support multi-user state.'
  fi
@@ -1325,7 +1584,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.15 ===
+=== sing-box Manager v2.0.16 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -1341,7 +1600,7 @@ menu(){
 25 Check manager update    26 Open temporary panel
 27 Close panel              28 Client IPv6 policy
 29 Users / accounting       30 Remote profiles
-31 Traffic report
+31 Traffic report          32 Cloudflare CDN
  0 Exit
 EOF
  local n p v; read -rp 'Select: ' n
@@ -1356,7 +1615,7 @@ EOF
  17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
  18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
  19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
- 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 28) read -rp 'IPv6 policy (status/test/auto/on/off; blank=status): ' v; dispatch client ipv6 "${v:-status}";; 29) read -rp 'init/list/add/disable/enable/password: ' v; case $v in init|list) user_cmd "$v";; *) read -rp 'User name: ' p; user_cmd "$v" "$p";; esac;; 30) read -rp 'on/off/rotate/revoke/info/open/close/status: ' v; case $v in open) read -rp 'Minutes (blank=15): ' p; profile_cmd open "${p:-15}";; close|status) profile_cmd "$v";; *) read -rp 'User (blank=user): ' p; profile_cmd "$v" "${p:-user}";; esac;; 31) traffic_cmd;; 0) return;; *) fail 'Invalid option.';;
+ 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 28) read -rp 'IPv6 policy (status/test/auto/on/off; blank=status): ' v; dispatch client ipv6 "${v:-status}";; 29) read -rp 'init/list/add/disable/enable/password: ' v; case $v in init|list) user_cmd "$v";; *) read -rp 'User name: ' p; user_cmd "$v" "$p";; esac;; 30) read -rp 'on/off/rotate/revoke/info/open/close/status: ' v; case $v in open) read -rp 'Minutes (blank=15): ' p; profile_cmd open "${p:-15}";; close|status) profile_cmd "$v";; *) read -rp 'User (blank=user): ' p; profile_cmd "$v" "${p:-user}";; esac;; 31) traffic_cmd;; 32) read -rp 'setup/enable/disable/status/test: ' v; cdn_cmd "$v";; 0) return;; *) fail 'Invalid option.';;
  esac
 }
 dispatch(){
@@ -1379,7 +1638,7 @@ dispatch(){
   rollback) managed; local v=${1:-}; if [[ -z $v && -f $D/previous-version ]]; then v=$(cat "$D/previous-version"); fi; version_change "${v#v}";;
   versions) managed; ls -1 "$BIN/versions"; echo "Current: $(readlink "$BIN/current")";;
   password|port|protocol) change "$cmd" "$@";;
-  panel) panel_cmd "$@";; subscription) subscription "$@";; user|users) user_cmd "$@";; profile) profile_cmd "$@";; traffic) traffic_cmd "$@";; cert) cert_cmd "$@";;
+  panel) panel_cmd "$@";; subscription) subscription "$@";; user|users) user_cmd "$@";; profile) profile_cmd "$@";; traffic) traffic_cmd "$@";; cdn) cdn_cmd "$@";; cert) cert_cmd "$@";;
   congestion) managed; congestion "$@";; backup) backup;;
   restore) managed; [[ -n ${1:-} && -s $1/state.json ]] || fail 'Specify backup directory.'; runhelper restore-candidate "$1"; apply_candidate;;
   uninstall) uninstall;; _renew-hook) renew_hook;; help) usage;; *) usage; fail 'Unknown command.';;
