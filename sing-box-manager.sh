@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.18 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.19 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.18
+MANAGER_VERSION=2.0.19
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -30,7 +30,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.18
+sing-box-manager v2.0.19
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
@@ -71,7 +71,7 @@ sing-box-manager v2.0.18
   warp client enable|disable|status|reset|forget NAME
   warp client import NAME /path/to/wgcf-profile.conf [reserved-base64-or-csv]
   warp client reserved NAME <base64-or-csv>
-    Optional client-only WARP (unofficial wgcf); manual Proxy selection, no VPS accounting.
+    Optional client-only WARP (unofficial wgcf); sing-box and Shadowrocket subscriptions; no VPS accounting.
   cert info|renew|test
   congestion [bbr|cubic]
   backup | restore <backup-directory> | uninstall
@@ -424,6 +424,22 @@ def user_entries(s,c,username):
   entries.append((name,o,uri))
  return entries
 
+def shadowrocket_links(s,entries,username):
+ # Keep the existing base64 line-list subscription. WireGuard URI follows the
+ # interoperable Sub-Store URI layout; no registration/management credentials.
+ links=[e[2] for e in entries]
+ w=s.get('warp',{}).get(username,{})
+ if w.get('enabled') and accounts(s)[username]['enabled']:
+  endpoint=w['endpoint']; peer=endpoint['peers'][0]
+  host=peer['address']; host=f'[{host}]' if ':' in host else host
+  q={'publickey':peer['public_key'],'address':','.join(endpoint['address']),
+     'mtu':endpoint['mtu'],'udp':1,'keepalive':peer['persistent_keepalive_interval'],
+     'dns':'1.1.1.1','allowedips':','.join(peer['allowed_ips'])}
+  if 'reserved' in peer: q['reserved']=','.join(map(str,peer['reserved']))
+  if 'pre_shared_key' in peer: q['presharedkey']=peer['pre_shared_key']
+  links.append(f'wireguard://{quote(endpoint["private_key"],safe="")}@{host}:{peer["port"]}/?{urlencode(q,quote_via=quote)}#WARP')
+ return '\n'.join(links)+'\n'
+
 def publish_profiles(s,c,remote_ipv6,gid):
  import shutil
  target=W.parent/'sing-box-manager-profiles'
@@ -440,7 +456,7 @@ def publish_profiles(s,c,remote_ipv6,gid):
     obj=full_client(s,entries,mode,remote_ipv6,name)
     obj['experimental']['cache_file']['cache_id']+='-'+name
     put(path/(stem+'.json'),obj,0o640,gid)
-   links='\n'.join(e[2] for e in entries)+'\n'
+   links=shadowrocket_links(s,entries,name)
    put(path/'shadowrocket.txt',base64.b64encode(links.encode()).decode()+'\n',0o640,gid)
   # Keep the new tree inaccessible until complete; old tokens disappear on publish.
   if target.exists():
@@ -475,7 +491,7 @@ def account_section(s):
    traffic+='<tr><td>'+html.escape(name)+'</td>'+''.join('<td>%.2f / %.2f</td>'%(a/1024**3,b/1024**3) for a,b in ((up,down),(mu,md),(tu,td)))+'</tr>'
   db.close()
  except Exception: pass
- return '<div class="downloads"><h2>独立用户与远程订阅（仅管理员）</h2><p>每个用户独立代理凭证和订阅 Token。WARP（如启用）仅加入完整 JSON，手动选择；不经过 VPS，不计入流量统计。复制对应链接到 SFM Remote Profile；仅面板开放期间可更新。链接含密码权限，请勿分享。</p><div class="table-scroll"><table><tr><th>用户</th><th>状态</th><th>远程配置</th></tr>'+''.join(rows)+'</table></div><h3>流量快照（GiB 上传 / 下载，UTC）</h3><p>生成时快照，非实时；连接事件采集可能漏记，不等同于服务商计费。CLI: sing-box-manager traffic。</p><div class="table-scroll"><table><tr><th>用户</th><th>今日</th><th>本月</th><th>累计</th></tr>'+(traffic or '<tr><td colspan="4">暂无统计</td></tr>')+'</table></div></div>'
+ return '<div class="downloads"><h2>独立用户与远程订阅（仅管理员）</h2><p>每个用户独立代理凭证和订阅 Token。WARP（如启用）加入完整 JSON 和 Shadowrocket 订阅；不经过 VPS，不计入流量统计。复制对应链接到 SFM 或 Shadowrocket；仅面板开放期间可更新。链接含密码权限，请勿分享。</p><div class="table-scroll"><table><tr><th>用户</th><th>状态</th><th>远程配置</th></tr>'+''.join(rows)+'</table></div><h3>流量快照（GiB 上传 / 下载，UTC）</h3><p>生成时快照，非实时；连接事件采集可能漏记，不等同于服务商计费。CLI: sing-box-manager traffic。</p><div class="table-scroll"><table><tr><th>用户</th><th>今日</th><th>本月</th><th>累计</th></tr>'+(traffic or '<tr><td colspan="4">暂无统计</td></tr>')+'</table></div></div>'
 
 if cmd=='init':
  h,email,t,hy,a,p,enabled,panel=args
@@ -622,7 +638,7 @@ elif cmd=='refresh':
  for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out),*profiles.items()]: put(W/name,data,0o640,gid)
  for filename in LEGACY_PROFILES: (W/filename).unlink(missing_ok=True)
  # This file stays outside web root, and is readable only by the nginx group.
- if token: put(W.parent/'sing-box-manager-subscription',base64.b64encode(links.encode()).decode()+'\n',0o640,gid)
+ if token: put(W.parent/'sing-box-manager-subscription',base64.b64encode(shadowrocket_links(s,entries,'user').encode()).decode()+'\n',0o640,gid)
  put(D/'client-ipv6.status.json',policy)
 else: raise ValueError(cmd)
 PY
@@ -1111,7 +1127,7 @@ PYWEB
  chmod 0700 "$BIN/web-api.py.new"; mv -f "$BIN/web-api.py.new" "$BIN/web-api.py"
  cat > "$WEB/dashboard.html.new" <<'HTMLWEB'
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box Manager · 管理面板</title><link rel="stylesheet" href="/dashboard.css"><script defer src="/dashboard.js"></script></head><body><main>
-<header><div><p class="eyebrow">SING-BOX MANAGER · v2.0.18</p><h1>管理面板</h1><p class="muted">临时会话 · HTTPS · 仅管理员</p></div><a href="/index.html">原版配置与节点二维码</a></header>
+<header><div><p class="eyebrow">SING-BOX MANAGER · v2.0.19</p><h1>管理面板</h1><p class="muted">临时会话 · HTTPS · 仅管理员</p></div><a href="/index.html">原版配置与节点二维码</a></header>
 <nav aria-label="管理模块"><button data-tab="overview" aria-pressed="true">概览</button><button data-tab="users">用户管理</button><button data-tab="profiles">订阅管理</button><button data-tab="traffic">流量统计</button><button data-tab="lines">线路 / CDN</button></nav>
 <div class="session"><span id="connection" role="status">正在读取服务器状态…</span><button id="reload" class="secondary">刷新</button><label><input type="checkbox" id="autorefresh" checked> 自动刷新（5 秒）</label></div>
 <div id="job" class="notice" hidden role="status"></div><div id="message" role="status" class="notice" hidden></div>
@@ -1143,7 +1159,7 @@ async function request(path,opts={}){const r=await fetch(path,{cache:'no-store',
 async function refresh(){if(loading)return;loading=true;try{data=await request('/api/status');$('connection').textContent='已连接 · UTC '+data.time.replace('T',' ').slice(0,19);$('connection').className='good';if(data.job?.id!==lastJob){lastJob=data.job?.id||'';}jobBanner();render();}catch(e){$('connection').textContent=e.message;$('connection').className='bad';}finally{loading=false;}}
 async function action(a,n=''){
  if(busy()||!data)return;
- let notes={ 'user.disable':'将禁用该用户的 VPS 代理和订阅，其他连接可能短暂中断。已下载的 WARP 凭证仍有效。','user.password':'将更换代理密码，旧配置将无法连接。需要刷新订阅；可能短暂中断其他连接。','user.add':'会重启代理服务，现有连接可能短暂中断。','user.enable':'会重启代理服务，现有连接可能短暂中断。','profile.rotate':'旧订阅 URL 立即失效；已下载的代理密码不会失效。','profile.revoke':'旧订阅 URL 立即失效并关闭订阅；不撤销已下载的代理密码或 WARP 私钥。','profile.off':'暂停下载配置；已下载配置仍可使用。','warp.enable':'同意 Cloudflare WARP 服务条款，并允许使用非官方 wgcf 为本人设备注册或复用凭证。','warp.reset':'同意 Cloudflare WARP 服务条款并重新注册本人设备；旧 WARP 凭证不会被远程撤销。','warp.disable':'只从订阅移除 WARP，已下载的凭证仍可使用。','cdn.enable':'可能重启代理服务及采集器，连接可能短暂中断。','cdn.disable':'可能重启代理服务，CDN 节点将从新配置中移除。'};
+ let notes={ 'user.disable':'将禁用该用户的 VPS 代理和订阅，其他连接可能短暂中断。已下载的 WARP 凭证仍有效。','user.password':'将更换代理密码，旧配置将无法连接。需要刷新订阅；可能短暂中断其他连接。','user.add':'会重启代理服务，现有连接可能短暂中断。','user.enable':'会重启代理服务，现有连接可能短暂中断。','profile.rotate':'旧订阅 URL 立即失效；已下载的代理密码不会失效。','profile.revoke':'旧订阅 URL 立即失效并关闭订阅；不撤销已下载的代理密码或 WARP 私钥。','profile.off':'暂停下载配置；已下载配置仍可使用。','warp.enable':'同意 Cloudflare WARP 服务条款，并允许使用非官方 wgcf 为本人设备注册或复用凭证。','warp.reset':'同意 Cloudflare WARP 服务条款并重新注册本人设备；旧 WARP 凭证不会被远程撤销。','warp.disable':'从 sing-box 和 Shadowrocket 订阅移除 WARP，已下载的凭证仍可使用。','cdn.enable':'可能重启代理服务及采集器，连接可能短暂中断。','cdn.disable':'可能重启代理服务，CDN 节点将从新配置中移除。'};
  if(!confirm(`${labels[a]} ${n}\n${notes[a]||'确认执行此操作？'}`))return;
  posting=true;render();msg('');try{let j=await request('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-SBM-CSRF':data.csrf},body:JSON.stringify({action:a,name:n,confirm:true,accept_terms:['warp.enable','warp.reset'].includes(a)})});data.job=j.job;jobBanner();if(a==='user.add')addDraft='';msg('任务已提交，请查看上方状态。');}catch(e){msg(e.message,true);}finally{posting=false;await refresh();render();}}
 function act(a,n,disabled=false,danger=false){return button(labels[a],()=>action(a,n),danger?'danger':'secondary',busy()||disabled);}
@@ -1153,7 +1169,7 @@ function overview(root){let t=data.traffic,rows=t.rows;let d=sum(rows,'today'),m
 function userView(root){let c=card('用户管理');if(!data.accounting)c.append(el('p','先在 SSH 执行 sing-box-manager user init。'));let input=el('input');input.type='text';input.placeholder='例如 macbook';input.maxLength=32;input.value=addDraft;input.addEventListener('input',()=>addDraft=input.value);let add=button('新增用户',()=>{if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(addDraft)){msg('用户名仅允许 1–32 位字母、数字、下划线及连字符。',true);return;}action('user.add',addDraft)},'primary',busy()||!data.accounting);c.append(append(el('div',undefined,'line'),input,add));c.append(table(['用户','代理状态','订阅','WARP','操作'],data.users.map(u=>[u.name,u.enabled?'已启用':'已禁用',u.profile?'已启用':'关闭',u.warp==='enabled'?'已启用':u.warp==='disabled'?'保留凭证':'未配置',append(el('div',undefined,'actions'),act(u.enabled?'user.disable':'user.enable',u.name,u.name==='user'||!data.accounting,u.enabled),act('user.password',u.name,u.name==='user'||!data.accounting,true),act(u.warp==='enabled'?'warp.disable':'warp.enable',u.name,!data.accounting||(!u.enabled&&u.warp!=='enabled')),act('warp.reset',u.name,!data.accounting||!u.enabled||u.warp==='none',true))])));c.append(el('p','默认 user 的代理密码及状态仍通过 SSH 管理。WARP 不支持在本面板远程撤销已下载的凭证。','muted'));root.append(c);}
 async function copy(input){try{await navigator.clipboard.writeText(input.value);msg('已复制订阅 URL，请妥善保管。')}catch{input.select();msg('请手动复制选中的 URL。')}}
 async function showQR(user,file){try{let j=await request('/api/qr?'+new URLSearchParams({user,file}));$('qrimg').src='data:image/png;base64,'+j.png;$('qrname').textContent=user+' · '+names[file];$('qr').showModal()}catch(e){msg(e.message,true)}}
-function profiles(root){let c=card('独立用户订阅');let select=el('select');data.users.forEach(u=>{let o=el('option',u.name);o.value=u.name;select.append(o)});if(!data.users.some(u=>u.name===selected))selected=data.users[0]?.name||'';select.value=selected;select.addEventListener('change',()=>{selected=select.value;render()});let u=data.users.find(u=>u.name===selected);c.append(append(el('div',undefined,'line'),el('strong','选择用户'),select));if(u){c.append(append(el('div',undefined,'actions'),act(u.profile?'profile.off':'profile.on',u.name,!data.accounting,u.profile),act('profile.rotate',u.name,!data.accounting,true),act('profile.revoke',u.name,!data.accounting,true)));c.append(el('p',u.enabled?(u.profile?'订阅已启用，地址只在临时面板开放期间可访问。':'订阅关闭。'):'用户已禁用，订阅不可访问。','muted'));Object.entries(u.urls).forEach(([file,url])=>{let input=el('input',undefined,'url');input.type='text';input.readOnly=true;input.value=url;input.setAttribute('aria-label',names[file]+' URL');let a=el('a','下载');a.href=url;a.download=file;a.rel='noreferrer';c.append(append(el('div',undefined,'line'),el('strong',names[file]),input,button('复制',()=>copy(input)),button('二维码',()=>showQR(u.name,file)),a))});}c.append(el('p','订阅 URL 等同于访问密码。轮换 Token 不会撤销已下载的代理凭证。','muted'));root.append(c);}
+function profiles(root){let c=card('独立用户订阅');let select=el('select');data.users.forEach(u=>{let o=el('option',u.name);o.value=u.name;select.append(o)});if(!data.users.some(u=>u.name===selected))selected=data.users[0]?.name||'';select.value=selected;select.addEventListener('change',()=>{selected=select.value;render()});let u=data.users.find(u=>u.name===selected);c.append(append(el('div',undefined,'line'),el('strong','选择用户'),select));if(u){c.append(append(el('div',undefined,'actions'),act(u.profile?'profile.off':'profile.on',u.name,!data.accounting,u.profile),act('profile.rotate',u.name,!data.accounting,true),act('profile.revoke',u.name,!data.accounting,true)));c.append(el('p',u.enabled?(u.profile?'订阅已启用，地址只在临时面板开放期间可访问。':'订阅关闭。'):'用户已禁用，订阅不可访问。','muted'));c.append(el('p',u.warp==='enabled'&&u.enabled?'WARP 已加入该用户的 sing-box 与 Shadowrocket 订阅。':'WARP 未加入当前用户订阅。','muted'));Object.entries(u.urls).forEach(([file,url])=>{let input=el('input',undefined,'url');input.type='text';input.readOnly=true;input.value=url;input.setAttribute('aria-label',names[file]+' URL');let a=el('a','下载');a.href=url;a.download=file;a.rel='noreferrer';c.append(append(el('div',undefined,'line'),el('strong',names[file]),input,button('复制',()=>copy(input)),button('二维码',()=>showQR(u.name,file)),a))});}c.append(el('p','订阅 URL 等同于访问密码。轮换 Token 不会撤销已下载的代理凭证。','muted'));root.append(c);}
 function trend(root,days){let c=card(`最近 ${days} 天流量（UTC）`);if(!data.traffic.available){c.append(el('p','暂无可读流量数据库。'));root.append(c);return;}let rows=data.traffic.days.slice(-days),max=Math.max(1,...rows.map(r=>r.up+r.down));c.append(table(['日期','合计趋势','上传','下载','合计'],rows.map(r=>{let m=el('meter');m.max=max;m.value=r.up+r.down;m.setAttribute('aria-label',gi(r.up+r.down));return [r.day,m,gi(r.up),gi(r.down),gi(r.up+r.down)]}),'trend'));root.append(c);}
 function trafficView(root){let c=card('流量统计');let controls=el('div',undefined,'actions');Object.entries({today:'今日',month:'本月',total:'累计'}).forEach(([v,l])=>controls.append(button(l,()=>{period=v;render()},v===period?'primary':'secondary')));c.append(controls);if(!data.traffic.available){c.append(el('p',data.traffic.error||'暂无流量数据。请检查采集服务。'));root.append(c);return;}let rows=data.traffic.rows, totals=new Map(data.users.map(u=>[u.name,[0,0]]));for(let r of rows){let v=totals.get(r.user)||[0,0];totals.set(r.user,[v[0]+r[period][0],v[1]+r[period][1]])}let s=sum(rows,period);c.append(el('h3',`合计 ${gi(s[0]+s[1])}`));c.append(table(['用户','上传','下载','合计'],[...totals.entries()].map(([n,[u,d]])=>[n,gi(u),gi(d),gi(u+d)])));c.append(el('h3','按用户 / 协议'));c.append(table(['用户','协议','上传','下载','合计'],rows.map(r=>[r.user,r.protocol,gi(r[period][0]),gi(r[period][1]),gi(r[period][0]+r[period][1])])));let m=data.traffic.meta;c.append(el('p',`采集状态：${m.status||'未知'}；最后事件 UTC：${m.last_event_utc||'暂无'}；断线次数：${m.disconnects||'0'}。`,'muted'));if(m.warning)c.append(el('p',m.warning,'bad'));c.append(el('p','按代理业务字节统计，可能因断线或重启漏记；不等于 VPS 计费流量。不包含 WARP 直连。','muted'));root.append(c);trend(root,30);}
 function lines(root){let c=card('代理线路');c.append(table(['协议','端口','状态'],data.protocols.map(p=>[p.name,p.port,data.proxy==='active'?'已配置 / 服务运行中':'已配置 / 服务未确认运行'])));c.append(el('p','WARP 为客户端独立出口，按用户启用。','muted'));root.append(c);let d=card('Cloudflare CDN');if(data.cdn){let x=data.cdn;d.append(el('p',`${x.domain}:${x.port} · ${x.enabled?'已启用':'已禁用'} · ${x.cert_mode}`),el('p',`证书到期：${x.expires||'无法读取'}`),append(el('div',undefined,'actions'),act(x.enabled?'cdn.disable':'cdn.enable','',false,x.enabled),act('cdn.test','',!x.enabled)));}else d.append(el('p','未配置 CDN。请在 SSH 运行 sing-box-manager cdn setup。'));d.append(el('p','证书申请、续期、DNS 设置和防火墙仍通过 SSH 管理；页面不会接收 Cloudflare API Token。','muted'));root.append(d);}
@@ -2223,7 +2239,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.18 ===
+=== sing-box Manager v2.0.19 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
