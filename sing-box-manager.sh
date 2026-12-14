@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.7 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.8 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.7
+MANAGER_VERSION=2.0.8
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -24,12 +24,15 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.7
+sing-box-manager v2.0.8
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|full|tun|mixed|outbounds|refresh]  (profiles target client core 1.14+)
   update [version] | rollback [version] | versions
-  self-update | self-rollback       (manager script only, no service restart)
+  self-update [--check|--force]     (manager script only, no service restart)
+    --check: fetch and validate upstream, report version, do not install.
+    --force: allow changed contents at the same version; never downgrade.
+  self-rollback                     (restore previous manager script)
   --version                         (manager version)
   password [trojan|hysteria2|anytls|all] [--prompt|--random|PASSWORD]
     No protocol or all alone: prompt for a shared password.
@@ -677,15 +680,22 @@ manager_file_version(){
  printf '%s\n' "${BASH_REMATCH[1]}"
 }
 manager_file_check(){
- local f=$1 size
+ local f=$1 size header_version declared_version
  [[ -f $f && ! -L $f && -s $f ]] || return 1
  size=$(stat -c %s -- "$f") || return 1
  (( size <= 1048576 )) || return 1
- manager_file_version "$f" >/dev/null || return 1
+ header_version=$(manager_file_version "$f") || return 1
+ # Require exactly one literal version declaration matching the header.
+ declared_version=$(grep '^MANAGER_VERSION=' "$f") || return 1
+ [[ $declared_version == "MANAGER_VERSION=$header_version" ]] || return 1
  env -u BASH_ENV -u ENV bash --noprofile --norc -n "$f" || return 1
 }
 manager_self_change() (
- local action=$1 current previous="${SELF}.previous" stage save oldver newver
+ local action=$1 mode=${2:-} current previous="${SELF}.previous" stage save oldver newver url nonce separator latest
+ case "$action:$mode" in
+  self-update:|self-update:--check|self-update:--force|self-rollback:) ;;
+  *) fail 'Usage: self-update [--check|--force] | self-rollback';;
+ esac
  # The caller already holds the global manager lock. Refuse symlinks.
  [[ -f $SELF && ! -L $SELF ]] || fail "No regular installed manager at $SELF. Download and install it first."
  [[ $(stat -c %u -- "$SELF") == 0 ]] || fail 'Installed manager is not root-owned.'
@@ -701,9 +711,16 @@ manager_self_change() (
  case $action in
   self-update)
    log "Checking manager upstream ($oldver installed)"
+   # A unique query string plus revalidation headers avoids ordinary stale CDN caches.
+   # These are cache-bypass requests, not a guarantee of upstream freshness.
+   nonce="$(date +%s)-${BASHPID}-${RANDOM}-${RANDOM}"
+   separator='?'; [[ $SELF_URL != *\?* ]] || separator='&'
+   url="${SELF_URL}${separator}t=${nonce}"
+   log 'Downloading upstream script (cache bypass requested)'
    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
      --connect-timeout 10 --max-time 60 --retry 2 --max-filesize 1048576 \
-     --output "$stage" "$SELF_URL" || fail 'Download failed; installed manager unchanged.'
+     --header 'Cache-Control: no-cache, no-store, max-age=0' --header 'Pragma: no-cache' \
+     --output "$stage" "$url" || fail 'Download failed; installed manager unchanged.'
    ;;
   self-rollback)
    [[ -f $previous && ! -L $previous && $(stat -c %u -- "$previous") == 0 ]] || fail "No root-owned rollback file at $previous."
@@ -713,11 +730,30 @@ manager_self_change() (
  esac
  manager_file_check "$stage" || fail 'Candidate failed manager header, size or Bash syntax validation; installed manager unchanged.'
  newver=$(manager_file_version "$stage")
- if cmp -s -- "$current" "$stage"; then log "Already at manager v$oldver (identical file)."; return 0; fi
  if [[ $action == self-update ]]; then
-  [[ $newver != "$oldver" ]] || fail 'Upstream changed without a version bump; refusing replacement.'
-  [[ $(printf '%s\n%s\n' "$oldver" "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Upstream version is older; refusing downgrade.'
- fi
+  log "Local version: $oldver"
+  log "Remote version: $newver"
+  log 'Downloaded script passed header, version, size and Bash syntax checks.'
+  latest=$(printf '%s\n%s\n' "$oldver" "$newver" | sort -V | tail -n 1)
+  if [[ $mode == --check ]]; then
+   if [[ $latest != "$newver" ]]; then log 'Upstream is older; downgrade refused.'
+   elif [[ $newver != "$oldver" ]]; then log 'Update available. Run sing-box-manager self-update.'
+   elif cmp -s -- "$current" "$stage"; then log 'Downloaded file is identical to installed manager.'
+   else log 'Same version, different contents. Review upstream; use self-update --force only if intended.'; fi
+   log 'Check only: no files replaced and no services restarted.'
+   return 0
+  fi
+  [[ $latest == "$newver" ]] || fail 'Upstream version is older; refusing downgrade (including --force).'
+  if cmp -s -- "$current" "$stage"; then
+   log "Already at manager v$oldver (downloaded file identical)."
+   log 'If GitHub shows a newer commit, retry later or download the exact reviewed commit SHA.'
+   return 0
+  fi
+  if [[ $newver == "$oldver" ]]; then
+   [[ $mode == --force ]] || fail 'Upstream changed without a version bump; review it or use self-update --force.'
+   warn 'Replacing changed contents at the same version (--force).'
+  fi
+ elif cmp -s -- "$current" "$stage"; then log "Rollback file is identical to installed manager v$oldver."; return 0; fi
  # Both staging files are in the same directory as the executable; rename is atomic.
  save=$(mktemp -- "${SELF}.backup.XXXXXXXX") || fail 'Cannot create backup staging file.'
  cp -- "$current" "$save" || fail 'Cannot back up current manager.'
@@ -734,7 +770,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.7 ===
+=== sing-box Manager v2.0.8 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -747,6 +783,7 @@ menu(){
 19 Backup config           20 Restore config
 21 Diagnostics             22 Uninstall
 23 Update manager          24 Rollback manager
+25 Check manager update
  0 Exit
 EOF
  local n p v; read -rp 'Select: ' n
@@ -761,7 +798,7 @@ EOF
  17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
  18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
  19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
- 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 0) return;; *) fail 'Invalid option.';;
+ 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 0) return;; *) fail 'Invalid option.';;
  esac
 }
 dispatch(){
@@ -777,7 +814,8 @@ dispatch(){
     refresh) refresh; log 'Client files refreshed (proxy not restarted).';;
     *) fail 'client [info|full|tun|mixed|outbounds|refresh]';;
    esac;;
-  self-update|self-rollback) [[ $# == 0 ]] || fail "Usage: $cmd"; manager_self_change "$cmd";;
+  self-update) [[ $# -le 1 ]] || fail 'Usage: self-update [--check|--force]'; manager_self_change "$cmd" "${1:-}";;
+  self-rollback) [[ $# == 0 ]] || fail 'Usage: self-rollback'; manager_self_change "$cmd";;
   update) managed; local v; v=$(fetch_version "${1:-latest}") || fail 'Download failed.'; version_change "$v";;
   rollback) managed; local v=${1:-}; if [[ -z $v && -f $D/previous-version ]]; then v=$(cat "$D/previous-version"); fi; version_change "${v#v}";;
   versions) managed; ls -1 "$BIN/versions"; echo "Current: $(readlink "$BIN/current")";;
