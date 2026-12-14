@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.12 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.13 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.12
+MANAGER_VERSION=2.0.13
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -25,13 +25,14 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.12
+sing-box-manager v2.0.13
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
-  client <full|tun|mixed>  (core 1.14+, adaptive remote IPv6)
+  client <full|tun|mixed>  (core 1.14+, Rule/Global/Direct, adaptive remote IPv6)
   client ipv6 [status|test|auto|on|off]
-    Domestic DNS and VPS bootstrap: IPv4 only. Remote DNS: auto by default.
+    Rule domestic DNS / Direct DNS / VPS bootstrap: IPv4 only.
+    Proxied DNS in Global or Rule: auto by default.
     auto: probe VPS IPv6 HTTPS on refresh; on/off: persistent manual override.
     test: probe only; status: show last generated policy. No proxy restart.
   update [version] | rollback [version] | versions
@@ -229,16 +230,18 @@ def full_client(s,entries,mode,remote_ipv6):
  if mode in ('combined','mixed'):
   for tag,port in (('mixed-in',7891),('mixed-proxy-in',7892)):
    inbounds.append({'type':'mixed','tag':tag,'listen':'127.0.0.1','listen_port':port,'set_system_proxy':False})
- # 7892 bypasses CN routing, but never overrides DNS, ads, private IPs or the VPS IPv6 policy.
+ # 7892 bypasses CN routing in Rule mode only; Global/Direct take precedence.
  # No inbound match for mixed-proxy-in in the TUN-only profile.
- force_rules=[{'inbound':['mixed-proxy-in'],'action':'route','outbound':'Proxy'}] if mode!='tun' else []
+ force_rules=[{'clash_mode':'Rule','inbound':['mixed-proxy-in'],'action':'route','outbound':'Proxy'}] if mode!='tun' else []
  def rs(tag,repo,filename):
   return {'type':'remote','tag':tag,'format':'binary','url':f'https://raw.githubusercontent.com/SagerNet/{repo}/rule-set/{filename}.srs','http_client':'rule-download','update_interval':'24h'}
  def route_match(out,**kw): return dict(kw,action='route',outbound=out)
  def dns_match(server,**kw): return dict(kw,action='route',server=server)
  def empty_aaaa(**kw): return dict(kw,query_type=['AAAA'],action='predefined',rcode='NOERROR')
- # Domestic rules and VPS bootstrap always filter AAAA; only filter all when VPS IPv6 is off.
- aaaa_rules=([empty_aaaa(domain=[s['domain']]),empty_aaaa(domain_suffix=['.cn']),empty_aaaa(rule_set='cn-domain')]
+ # Bootstrap is IPv4 in every mode. Direct never offers public IPv6; Global follows VPS capability.
+ aaaa_rules=([empty_aaaa(domain=[s['domain']]),empty_aaaa(clash_mode='Direct'),
+              empty_aaaa(clash_mode='Rule',domain_suffix=['.cn']),
+              empty_aaaa(clash_mode='Rule',rule_set='cn-domain')]
              if remote_ipv6 else [empty_aaaa()])
  reject6={'ip_version':6,'action':'reject','no_drop':True}
  # Explicit AND avoids accidentally matching all IPv6 OR all CN destinations.
@@ -260,8 +263,10 @@ def full_client(s,entries,mode,remote_ipv6):
    'rules':[{'rule_set':'ads','action':'reject'},
     *aaaa_rules,
     dns_match('domestic-doh',domain=[s['domain']]),
-    dns_match('domestic-doh',domain_suffix=['.cn']),
-    dns_match('domestic-doh',rule_set='cn-domain')],
+    dns_match('domestic-doh',clash_mode='Direct'),
+    dns_match('remote-doh',clash_mode='Global'),
+    dns_match('domestic-doh',clash_mode='Rule',domain_suffix=['.cn']),
+    dns_match('domestic-doh',clash_mode='Rule',rule_set='cn-domain')],
    'final':'remote-doh',**({} if remote_ipv6 else {'strategy':'ipv4_only'}),'reverse_mapping':True},
   'inbounds':inbounds,
   'outbounds':[
@@ -274,18 +279,21 @@ def full_client(s,entries,mode,remote_ipv6):
     {'rule_set':'ads','action':'reject'},
     route_match('direct',ip_is_private=True),
     # No remote IPv6: reject public IPv6 before forced proxy. Private LAN stays direct.
-    *([] if remote_ipv6 else [reject6]),
+    *([dict(reject6,clash_mode='Direct')] if remote_ipv6 else [reject6]),
+    # Modes precede Mixed port and normal CN rules; ads/LAN/DNS stay above them.
+    route_match('direct-cn',clash_mode='Direct'),
+    route_match('Proxy',clash_mode='Global'),
     *force_rules,
     *domestic_guards,
-    route_match('direct-cn',domain_suffix=['.cn']),
-    route_match('direct-cn',rule_set='cn-domain'),
+    route_match('direct-cn',clash_mode='Rule',domain_suffix=['.cn']),
+    route_match('direct-cn',clash_mode='Rule',rule_set='cn-domain'),
     route_match('Proxy',rule_set='foreign-domain'),
     resolve_remote,
     *cn_ip_guard,
     route_match('direct-cn',rule_set='cn-ip')],
    'rule_set':[rs('ads','sing-geosite','geosite-category-ads-all'),rs('cn-domain','sing-geosite','geosite-cn'),rs('foreign-domain','sing-geosite','geosite-geolocation-!cn'),rs('cn-ip','sing-geoip','geoip-cn')],
    'final':'Proxy'},
-  'experimental':{'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']+'-'+mode+('-remote-dual' if remote_ipv6 else '-ipv4-only')}}
+  'experimental':{'clash_api':{'default_mode':'Rule'},'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']+'-'+mode+('-remote-dual' if remote_ipv6 else '-ipv4-only')}}
  }
 
 if cmd=='init':
@@ -343,8 +351,8 @@ elif cmd=='refresh':
 <tr><th scope="row">纯 TUN<small>SFM / SFI / SFA</small></th><td>支持</td><td>—</td><td>—</td><td><a href="/client-tun.json" download>下载 JSON</a></td></tr>
 <tr><th scope="row">纯 Mixed<small>ZeroOmega / 开发工具</small></th><td>—</td><td>支持</td><td>支持</td><td><a href="/client-mixed.json" download>下载 JSON</a></td></tr>
 </tbody></table></div><p><a href="/outbounds.json" download>下载 outbounds.json</a>（仅节点片段，供合并到已有配置，不是完整可运行配置）。</p>
-<div class="notes"><h3>国内 IPv4 / 国外自适应 DNS</h3><p><strong>当前国外策略：'''+('IPv4 + IPv6（双栈）' if remote_ipv6 else '仅 IPv4')+'''</strong>；模式：'''+e(ipv6_mode)+'''；依据：'''+e(ipv6_reason)+'''。配置生成时间（UTC）：'''+e(policy['generated_at'])+'''。</p><p>国内域名及 VPS 自身域名仅解析 IPv4；国内 AAAA 查询返回空结果。国外域名通过代理解析，当 VPS 的 IPv6 HTTPS 检测成功时允许 AAAA，否则全部公网 AAAA 查询返回空结果，并拒绝公网 IPv6 目标。国内 IPv6 直连仍受限制；7892 强制代理在 VPS 支持时允许 IPv6。TUN 始终接管双栈，私有 IP 保持直连。</p><p>检测仅代表生成时的连通性，不能保证所有 IPv6 目标均可达。手动 on/off 可覆盖检测。网络变化后执行 <code>sing-box-manager client refresh</code>，重新下载并导入。应用缓存、内置 DoH、HTTPS/SVCB 地址提示及未被接管的流量不一定受 DNS 规则控制。</p></div>
-<div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：自动分流（国内直连、国外代理）。<br><code>7892</code>：公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理、已识别的私有 IP 及 VPS 不支持 IPv6 时的公网 IPv6 拒绝规则例外。DNS 仍使用共同的分流规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
+<div class="notes"><h3>国内 IPv4 / 国外自适应 DNS</h3><p><strong>当前国外策略：'''+('IPv4 + IPv6（双栈）' if remote_ipv6 else '仅 IPv4')+'''</strong>；模式：'''+e(ipv6_mode)+'''；依据：'''+e(ipv6_reason)+'''。配置生成时间（UTC）：'''+e(policy['generated_at'])+'''。</p><p>Rule 模式下国内域名仅解析 IPv4，国外域名通过代理解析；Global 模式下国内外业务域名均通过代理解析；Direct 模式下业务域名使用国内 DoH，仅解析 IPv4。VPS 自身域名始终使用直连加密 DNS 并仅解析 IPv4。VPS 的 IPv6 HTTPS 检测成功时，代理流量允许 IPv6；否则全部 AAAA 查询返回空结果，并拒绝公网 IPv6 目标。国内 IPv6 直连仍受限制。TUN 保持双栈接管，私有 IP 保持直连。</p><p>检测仅代表生成时的连通性，不能保证所有 IPv6 目标均可达。手动 on/off 可覆盖检测。网络变化后执行 <code>sing-box-manager client refresh</code>，重新下载并导入。应用缓存、内置 DoH、HTTPS/SVCB 地址提示及未被接管的流量不一定受 DNS 规则控制。</p></div>
+<div class="notes"><h3>SFM 路由模式（Mode）与代理协议（Proxy）</h3><p>在支持模式选择器的客户端 Dashboard 中切换 Rule / Global / Direct（新配置默认 Rule）。Mode 决定流量如何转发；Proxy 独立选择 Auto / Trojan / Hysteria2 / AnyTLS（取决于已启用节点）。无需开放 Clash API HTTP 端口。</p><div class="table-scroll" tabindex="0" role="region" aria-label="路由模式对比"><table><thead><tr><th scope="col">模式</th><th scope="col">TUN / 7891</th><th scope="col">7892</th><th scope="col">业务 DNS</th></tr></thead><tbody><tr><th scope="row">Rule（默认）</th><td>国内直连，国外代理</td><td>公网代理</td><td>国内 DoH / 代理 DoH 分流</td></tr><tr><th scope="row">Global</th><td>公网代理</td><td>公网代理</td><td>代理 DoH</td></tr><tr><th scope="row">Direct</th><td>公网直连</td><td>公网直连</td><td>国内 DoH，仅 IPv4</td></tr></tbody></table></div><p>所有模式保留广告过滤、私有 IP 直连、DNS 接管和 IPv6 保护。切换模式不会关闭 TUN；Direct 仍由 sing-box 处理，规则下载、测速等内部请求仍可能经过 VPS。已有连接和 DNS 缓存可能需要重新建立或刷新。</p></div><div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；默认 Rule 模式下国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。Rule 模式国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析；Global / Direct 模式按上表执行。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：Rule 模式自动分流（国内直连、国外代理）。<br><code>7892</code>：Rule 模式公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理、已识别的私有 IP 及 VPS 不支持 IPv6 时的公网 IPv6 拒绝规则例外。Rule 模式 DNS 仍使用共同分流规则。Global 或 Direct 模式优先于端口规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
  css='''*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182438;font:15px/1.6 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:24px}article{background:white;border:1px solid #dce2e9;border-radius:12px;padding:18px;min-width:0}h2{font-size:20px;overflow-wrap:anywhere}.qr{display:block;width:208px;max-width:100%;margin:auto}input,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;overflow-wrap:anywhere}button{padding:7px 10px;margin:5px 5px 8px 0;background:#245579;color:white;border:0;border-radius:5px;cursor:pointer}a{color:#245579}.downloads{background:#fff;border:1px solid #dce2e9;border-radius:12px;padding:18px}.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:left;padding:10px;border-bottom:1px solid #dce2e9;vertical-align:top}thead{background:#eef3f8}th small{display:block;color:#65758a;font-weight:400}.notes h3{margin-bottom:4px}code{background:#eef3f8;padding:2px 4px;border-radius:4px}footer{margin-top:24px;color:#65758a}'''
  js='''document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.copy||b.dataset.toggle;if(!id)return;const el=document.getElementById(id);if(b.dataset.toggle){el.type=el.type==='password'?'text':'password';return}try{await navigator.clipboard.writeText(el.value);document.getElementById('status').textContent='已复制'}catch{document.getElementById('status').textContent='请手动复制'}});'''
  for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out),*profiles.items()]: put(W/name,data,0o640,gid)
@@ -912,7 +920,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.12 ===
+=== sing-box Manager v2.0.13 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -951,7 +959,7 @@ dispatch(){
   start|stop|restart) managed; systemctl "$cmd" "$UNIT";;
   logs) managed; journalctl -u "$UNIT" -f;;
   client) managed; case ${1:-info} in
-    info) cat "$D/links.txt"; printf '\nClient profiles (core 1.14+, domestic IPv4 / adaptive remote IPv6):\n'; local stem missing=0; for stem in client client-tun client-mixed; do printf '  %s/%s.json\n' "$D" "$stem"; [[ -s $D/$stem.json ]] || missing=1; done; printf '  %s/outbounds.json  Node fragment only\n' "$D"; [[ $missing == 0 ]] || echo 'Run sing-box-manager client refresh to generate all profiles.'; client_ipv6 status;;
+    info) cat "$D/links.txt"; printf '\nClient profiles (core 1.14+, Rule/Global/Direct, adaptive remote IPv6):\n'; local stem missing=0; for stem in client client-tun client-mixed; do printf '  %s/%s.json\n' "$D" "$stem"; [[ -s $D/$stem.json ]] || missing=1; done; printf '  %s/outbounds.json  Node fragment only\n' "$D"; [[ $missing == 0 ]] || echo 'Run sing-box-manager client refresh to generate all profiles.'; client_ipv6 status;;
     full|tun|mixed) [[ $# == 1 ]] || fail 'Usage: client <full|tun|mixed> (adaptive remote IPv6; use client ipv6 to set policy)'; local profile=client; case $1 in tun) profile=client-tun;; mixed) profile=client-mixed;; esac; profile="$profile.json"; [[ -s $D/$profile ]] || fail 'Run client refresh first.'; cat "$D/$profile";;
     outbounds) cat "$D/outbounds.json";;
     ipv6) shift; client_ipv6 "$@";;
