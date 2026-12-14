@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.8 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.9 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,11 +10,12 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.8
+MANAGER_VERSION=2.0.9
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
 PANEL=sing-box-manager-panel.service
+PANEL_DROPIN=/etc/systemd/system/$PANEL.d/90-on-demand.conf
 TIMER=sing-box-manager-renew.timer
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/91-sing-box-manager
 SYS=/etc/sysctl.d/99-sing-box-manager.conf
@@ -24,7 +25,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.8
+sing-box-manager v2.0.9
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|full|tun|mixed|outbounds|refresh]  (profiles target client core 1.14+)
@@ -39,7 +40,9 @@ sing-box-manager v2.0.8
     Single protocol alone: random (unchanged); --prompt: hidden input (blank=random).
     all updates every protocol, including disabled ones.
   port <protocol> <port> | protocol <protocol> <on|off>
-  panel info|refresh|password|start|stop
+  panel info|refresh|open [minutes]|close
+    start=open; stop=close; password=open (new temporary password).
+    Default 15 minutes; allowed 1-120. No boot startup.
   subscription on|off|rotate|info
   cert info|renew|test
   congestion [bbr|cubic]
@@ -369,13 +372,62 @@ EOF
  chmod 0600 "$N/nginx.conf"
  /usr/sbin/nginx -t -c "$N/nginx.conf"
 }
-panel_setup(){
- local password h p code; h=$(state domain); p=$(state panel_port)
- install -d -o root -g "$NGROUP" -m 0750 "$N" "$WEB"
+# Systemd enforces the deadline even after the SSH session exits. No persistent plaintext password.
+panel_policy(){
+ local minutes=$1
+ install -d -m 0755 "$(dirname "$PANEL_DROPIN")"
+ cat > "$PANEL_DROPIN" <<EOF
+[Service]
+Restart=no
+RuntimeMaxSec=${minutes}min
+KillSignal=SIGTERM
+TimeoutStopSec=5s
+ExecStartPre=/usr/bin/test -s $N/htpasswd
+ExecStopPost=/usr/bin/rm -f $N/htpasswd $D/panel-login.txt
+EOF
+ chmod 0644 "$PANEL_DROPIN"
+ systemctl daemon-reload
+}
+panel_close(){
+ # Stop first, then invalidate any legacy login and disable startup on boot.
+ systemctl disable --now "$PANEL" || fail 'Cannot stop/disable panel; inspect systemctl status.'
+ rm -f "$N/htpasswd" "$D/panel-login.txt"
+ panel_policy 15
+ systemctl reset-failed "$PANEL" 2>/dev/null || true
+ log 'Panel closed; previous login invalidated. Proxy and certificate timer unchanged.'
+}
+panel_open() (
+ local minutes=${1:-15} password h p code path ok=0
+ [[ $# -le 1 && $minutes =~ ^[1-9][0-9]{0,2}$ ]] && (( minutes <= 120 )) || fail 'Use panel open [minutes], 1-120.'
+ h=$(state domain); p=$(state panel_port)
+ panel_close
+ # Never leave a running panel or reusable login after a failed open.
+ trap 'if [[ $ok != 1 ]]; then systemctl stop "$PANEL" || warn "Cannot stop panel; inspect systemctl status immediately."; rm -f "$N/htpasswd" "$D/panel-login.txt"; fi' EXIT
+ trap 'exit 130' INT
+ trap 'exit 143' TERM
+ free_port t "$p"
+ panel_policy "$minutes"
  password=$(openssl rand -hex 18)
  printf '%s\n' "$password" | htpasswd -i -B -C 10 -c "$N/htpasswd" admin >/dev/null
  chown root:"$NGROUP" "$N/htpasswd"; chmod 0640 "$N/htpasswd"
- printf 'URL: https://%s:%s/\nUsername: admin\nInitial password: %s\n' "$h" "$p" "$password" > "$D/panel-login.txt"
+ if command -v restorecon >/dev/null; then restorecon -F "$N/htpasswd"; fi
+ copy_panel_cert; refresh; nginx_conf
+ firewall "$p/tcp"
+ systemctl start "$PANEL"; wait_active "$PANEL" || fail 'Panel did not start.'
+ for path in / /outbounds.json /client.json /client-tun.json /client-mixed.json; do
+  code=$(curl -q -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p$path")
+  [[ $code == 401 ]] || fail "Panel authentication check failed ($path: $code)."
+ done
+ code=$(printf 'user = "admin:%s"\n' "$password" | curl -q --config - -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p/")
+ [[ $code == 200 ]] || fail 'Authenticated page check failed.'
+ printf '\nURL: https://%s:%s/\nUsername: admin\nTemporary password: %s\nLifetime: %s minutes from service start (includes checks).\nPassword is shown only once.\nClose early: sing-box-manager panel close\n' "$h" "$p" "$password" "$minutes"
+ if [[ -s $D/subscription.token ]]; then warn 'Existing subscription token can access the subscription while the panel is open; use subscription off to revoke it.'; fi
+ unset password
+ ok=1
+)
+panel_setup(){
+ local h p; h=$(state domain); p=$(state panel_port)
+ install -d -o root -g "$NGROUP" -m 0750 "$N" "$WEB"
  copy_panel_cert; refresh; selinux_panel; nginx_conf
  cat > "/etc/systemd/system/$PANEL" <<EOF
 [Unit]
@@ -386,21 +438,14 @@ Type=simple
 ExecStartPre=/usr/sbin/nginx -t -c $N/nginx.conf
 ExecStart=/usr/sbin/nginx -c $N/nginx.conf -g 'daemon off;'
 ExecReload=/usr/sbin/nginx -c $N/nginx.conf -s reload
-KillSignal=SIGQUIT
-Restart=on-failure
-RestartSec=3
+KillSignal=SIGTERM
+Restart=no
 [Install]
 WantedBy=multi-user.target
 EOF
- firewall "$p/tcp"
- systemctl daemon-reload; systemctl enable --now "$PANEL"; wait_active "$PANEL" || fail 'Panel did not start.'
- for path in / /outbounds.json /client.json /client-tun.json /client-mixed.json; do
-  code=$(curl -sS --max-time 10 --resolve "$h:$p:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$h:$p$path")
-  [[ $code == 401 ]] || fail "Panel authentication check failed ($path: $code)."
- done
- code=$(printf 'user = "admin:%s"\n' "$password" | curl --config - -sS --max-time 10 --resolve "$h:$p:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$h:$p/")
- [[ $code == 200 ]] || fail 'Authenticated page check failed.'
- unset password
+ systemctl daemon-reload
+ panel_close
+ log 'Panel installed but not listening. Run sing-box-manager panel open when needed.'
 }
 congestion(){
  local algo=${1:-}; if [[ -z $algo ]]; then sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc; return; fi
@@ -425,7 +470,7 @@ preflight_install(){
  if systemctl cat sing-box.service >/dev/null 2>&1; then
   warn 'Conflict: existing sing-box.service'; found=1
  fi
- for p in /etc/sing-box-oneclick /etc/sing-box/config.json "$D" "$BIN" "$N" "$WEB" "$SYS" "$HOOK" /var/www/sing-box-manager-subscription; do
+ for p in /etc/sing-box-oneclick /etc/sing-box/config.json "$D" "$BIN" "$N" "$WEB" "$SYS" "$HOOK" "$PANEL_DROPIN" /var/www/sing-box-manager-subscription; do
   if [[ -e $p || -L $p ]]; then warn "Conflict: $p"; found=1; fi
  done
  if [[ -e $SELF || -L $SELF ]]; then
@@ -599,16 +644,24 @@ version_change(){
 panel_info(){
  managed; if [[ $(state panel) != True ]]; then echo 'Panel disabled.'; return; fi
  printf 'Panel: https://%s:%s/\nUsername: admin\n' "$(state domain)" "$(state panel_port)"
- if [[ -f $D/panel-login.txt ]]; then echo "Initial password: sudo cat $D/panel-login.txt"; else echo 'Password changed; reset with panel password if needed.'; fi
+ if [[ ! -f $PANEL_DROPIN ]]; then
+  warn 'Legacy panel policy: may be always on. Run panel close to migrate, or panel open to start a temporary session.'
+ fi
+ if systemctl is-active --quiet "$PANEL"; then
+  echo 'Status: OPEN'
+  systemctl show "$PANEL" -p ActiveEnterTimestamp -p RuntimeMaxUSec
+ else echo 'Status: CLOSED'; fi
+ echo 'Temporary password is shown only on open. Run panel open [minutes] to create a new session.'
+ if [[ -s $D/subscription.token ]]; then echo 'Subscription enabled; accessible only while panel is running.'; fi
 }
 panel_cmd(){
  managed; [[ $(state panel) == True ]] || fail 'Panel disabled at install; reinstall with ENABLE_PANEL=1 to enable.'
  case ${1:-info} in
   info) panel_info;;
   refresh) refresh;;
-  password) htpasswd -B -C 10 "$N/htpasswd" admin; chown root:"$NGROUP" "$N/htpasswd"; chmod 0640 "$N/htpasswd"; rm -f "$D/panel-login.txt";;
-  start|stop) systemctl "$1" "$PANEL";;
-  *) fail 'panel info|refresh|password|start|stop';;
+  open|start|password) shift; panel_open "$@";;
+  close|stop) [[ $# == 1 ]] || fail 'Usage: panel close'; panel_close;;
+  *) fail 'panel info|refresh|open [minutes]|close';;
  esac
 }
 subscription(){
@@ -626,7 +679,7 @@ subscription(){
  # Test before reload; if it fails, restore previous routing and content.
  if refresh && nginx_conf && { ! systemctl is-active --quiet "$PANEL" || systemctl reload "$PANEL"; }; then
   [[ $action != off ]] || rm -f /var/www/sing-box-manager-subscription
-  rm -rf "$tmp"; log 'Subscription setting updated. Treat URL as a password.'; return
+  rm -rf "$tmp"; log 'Subscription setting updated. Treat URL as a password. It is reachable only while the panel is open.'; return
  fi
  rm -f "$D/subscription.token"; [[ ! -f $tmp/token ]] || cp -p "$tmp/token" "$D/subscription.token"
  cp -p "$tmp/nginx.conf" "$N/nginx.conf"; refresh; if systemctl is-active --quiet "$PANEL"; then systemctl reload "$PANEL"; fi
@@ -666,6 +719,7 @@ uninstall(){
  [[ $confirm == REMOVE ]] || fail 'Cancelled.'
  if [[ -s $S && -s $C && -L $BIN/current ]]; then backup >&2; fi
  for u in "$TIMER" sing-box-manager-renew.service "$PANEL" "$UNIT"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
+ rm -f "$PANEL_DROPIN"; rmdir "$(dirname "$PANEL_DROPIN")" 2>/dev/null || true
  rm -f "/etc/systemd/system/$TIMER" /etc/systemd/system/sing-box-manager-renew.service "/etc/systemd/system/$PANEL" "/etc/systemd/system/$UNIT" "$HOOK" "$SYS" "$SELF" /var/www/sing-box-manager-subscription
  rm -rf "$D" "$BIN" "$N" "$WEB"
  systemctl daemon-reload
@@ -766,11 +820,11 @@ manager_self_change() (
  mv -fT -- "$stage" "$SELF" || fail 'Cannot activate manager; previous copy retained.'
  log "Manager v$oldver -> v$newver. Backup: $previous"
  log 'Proxy, panel, TLS and client files unchanged. No services restarted.'
- if [[ $action == self-update ]]; then log 'Run client refresh separately if the new version changes client generation.'; fi
+ if [[ $action == self-update ]]; then log 'Run client refresh separately if the new version changes client generation.'; log 'For on-demand panel policy, run panel close or panel open.'; fi
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.8 ===
+=== sing-box Manager v2.0.9 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -778,12 +832,13 @@ menu(){
  9 Rollback version       10 Change proxy password
 11 Change port            12 Enable/disable protocol
 13 Panel info             14 Refresh panel
-15 Change panel password   16 Subscription management
+15 New panel session      16 Subscription management
 17 TLS certificate         18 TCP congestion algorithm
 19 Backup config           20 Restore config
 21 Diagnostics             22 Uninstall
 23 Update manager          24 Rollback manager
-25 Check manager update
+25 Check manager update    26 Open temporary panel
+27 Close panel
  0 Exit
 EOF
  local n p v; read -rp 'Select: ' n
@@ -798,7 +853,7 @@ EOF
  17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
  18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
  19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
- 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 0) return;; *) fail 'Invalid option.';;
+ 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 0) return;; *) fail 'Invalid option.';;
  esac
 }
 dispatch(){
