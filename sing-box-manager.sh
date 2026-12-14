@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.10 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.12 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.10
+MANAGER_VERSION=2.0.12
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -25,14 +25,15 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.10
+sing-box-manager v2.0.12
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
-  client <full|tun|mixed> [ipv4|ipv4-first|dual]  (core 1.14+)
-    ipv4 (default): domestic IPv4 only; foreign DNS unchanged.
-    ipv4-first: prefer IPv4 when the domestic outbound resolves a domain.
-    dual: allow both IPv4 and IPv6; proxy bootstrap always IPv4.
+  client <full|tun|mixed>  (core 1.14+, adaptive remote IPv6)
+  client ipv6 [status|test|auto|on|off]
+    Domestic DNS and VPS bootstrap: IPv4 only. Remote DNS: auto by default.
+    auto: probe VPS IPv6 HTTPS on refresh; on/off: persistent manual override.
+    test: probe only; status: show last generated policy. No proxy restart.
   update [version] | rollback [version] | versions
   self-update [--check|--force]     (manager script only, no service restart)
     --check: fetch and validate upstream, report version, do not install.
@@ -180,7 +181,7 @@ activate(){ local v=$1; [[ -x $BIN/versions/$v/sing-box ]] || fail 'Version not 
 check_config(){ "$BIN/current/sing-box" check -c "${1:-$C}"; }
 # Python helper: config generation, state/port validation, client assets, URI and QR generation.
 helper(){ python3 - "$@" <<'PY'
-import base64,grp,html,json,os,pathlib,re,secrets,subprocess,sys,tempfile
+import base64,datetime,grp,html,json,os,pathlib,re,secrets,subprocess,sys,tempfile
 from urllib.parse import quote,urlencode
 cmd,*args=sys.argv[1:]; D=pathlib.Path(args.pop(0)); W=pathlib.Path(args.pop(0)); C=D/'config.json'; S=D/'state.json'
 P=('trojan','hysteria2','anytls'); names={'trojan':'Trojan','hysteria2':'Hysteria2','anytls':'AnyTLS'}
@@ -211,43 +212,44 @@ def config(s):
   ins.append(i)
  return {'log':{'level':'warn','timestamp':True},'inbounds':ins,'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}}
 PROFILE_MODES=(('client','combined'),('client-tun','tun'),('client-mixed','mixed'))
-IP_POLICIES=('ipv4','ipv4-first','dual')
-def profile_name(stem,policy):
- return stem+('' if policy=='ipv4' else '-'+policy)+'.json'
-def full_client(s,entries,mode,policy='ipv4'):
- # Client target: sing-box 1.14+; omit stack to use the core default (new sing-tun in 1.15+).
+# Obsolete profiles from v2.0.10: remove only these exact managed filenames.
+LEGACY_PROFILES=tuple(stem+suffix+'.json' for stem,mode in PROFILE_MODES for suffix in ('-ipv4-first','-dual'))
+def full_client(s,entries,mode,remote_ipv6):
+ # Client target: sing-box 1.14+; domestic IPv4, remote dual stack when VPS supports it.
  # Keep proxy bootstrap independent from the proxy itself. No plaintext DNS fallback.
  nodes=[dict(o,tag=names[o['type']],domain_resolver={'server':'domestic-doh','strategy':'ipv4_only'}) for name,o,uri in entries]
  tags=[x['tag'] for x in nodes]
  assert tags and len(set(tags))==len(tags)
- assert mode in ('combined','tun','mixed') and policy in IP_POLICIES
- # Domain-based local policy, not a blanket IPv6 ban. Keep the TUN dual-stack.
- # Use explicit AAAA NODATA rules instead of deprecated DNS rule action strategy.
- domestic_matches=[{'domain_suffix':['.cn']},{'rule_set':'cn-domain'}]
- domestic_aaaa=[dict(match,query_type=['AAAA'],action='predefined',rcode='NOERROR')
-                for match in [{'domain':[s['domain']]},*domestic_matches]] if policy=='ipv4' else []
- domestic_resolver={'server':'domestic-doh'}
- if policy=='ipv4': domestic_resolver['strategy']='ipv4_only'
- if policy=='ipv4-first': domestic_resolver['strategy']='prefer_ipv4'
- # A cached or literal domestic IPv6 destination cannot be converted to IPv4.
- # Fail it locally rather than attempting an unavailable direct IPv6 route.
- # Private destinations and explicitly forced proxy traffic remain exceptions.
- domestic_v6_guard=[dict(match,ip_version=6,action='reject',no_drop=True)
-                    for match in domestic_matches] if policy=='ipv4' else []
- cn_ip_v6_guard=[{'rule_set':'cn-ip','ip_version':6,'action':'reject','no_drop':True}] if policy=='ipv4' else []
+ assert mode in ('combined','tun','mixed')
+ domestic_resolver={'server':'domestic-doh','strategy':'ipv4_only'}
+ remote_resolver={'server':'remote-doh',**({} if remote_ipv6 else {'strategy':'ipv4_only'})}
  inbounds=[]
  if mode in ('combined','tun'):
   inbounds.append({'type':'tun','tag':'tun-in','address':['172.19.0.1/30','fdfe:dcba:9876::1/126'],'mtu':1400,'auto_route':True,'strict_route':True,'dns_mode':'hijack'})
  if mode in ('combined','mixed'):
   for tag,port in (('mixed-in',7891),('mixed-proxy-in',7892)):
    inbounds.append({'type':'mixed','tag':tag,'listen':'127.0.0.1','listen_port':port,'set_system_proxy':False})
- # 7892 bypasses CN routing, but never overrides DNS, ads or recognized private IPs.
+ # 7892 bypasses CN routing, but never overrides DNS, ads, private IPs or the VPS IPv6 policy.
  # No inbound match for mixed-proxy-in in the TUN-only profile.
  force_rules=[{'inbound':['mixed-proxy-in'],'action':'route','outbound':'Proxy'}] if mode!='tun' else []
  def rs(tag,repo,filename):
   return {'type':'remote','tag':tag,'format':'binary','url':f'https://raw.githubusercontent.com/SagerNet/{repo}/rule-set/{filename}.srs','http_client':'rule-download','update_interval':'24h'}
  def route_match(out,**kw): return dict(kw,action='route',outbound=out)
  def dns_match(server,**kw): return dict(kw,action='route',server=server)
+ def empty_aaaa(**kw): return dict(kw,query_type=['AAAA'],action='predefined',rcode='NOERROR')
+ # Domestic rules and VPS bootstrap always filter AAAA; only filter all when VPS IPv6 is off.
+ aaaa_rules=([empty_aaaa(domain=[s['domain']]),empty_aaaa(domain_suffix=['.cn']),empty_aaaa(rule_set='cn-domain')]
+             if remote_ipv6 else [empty_aaaa()])
+ reject6={'ip_version':6,'action':'reject','no_drop':True}
+ # Explicit AND avoids accidentally matching all IPv6 OR all CN destinations.
+ def cn_guard(match,ip_match):
+  return {'type':'logical','mode':'and','rules':[match,ip_match],'action':'reject','no_drop':True}
+ # Known domestic domain/IP literals are not dialed on the client's broken IPv6 interface.
+ domestic_guards=[cn_guard(match,{'ip_version':6}) for match in ({'domain_suffix':['.cn']},{'rule_set':'cn-domain'})] if remote_ipv6 else []
+ # Unknown domains may be resolved to a list of IPs. Never direct a list containing IPv6
+ # on a CN-IP match; conservative rejection in the ambiguous mixed-family case.
+ cn_ip_guard=[cn_guard({'rule_set':'cn-ip'},{'ip_cidr':['::/0']})] if remote_ipv6 else []
+ resolve_remote={'action':'resolve','server':'remote-doh',**({} if remote_ipv6 else {'strategy':'ipv4_only'})}
  return {
   'log':{'level':'warn','timestamp':True},
   'http_clients':[{'tag':'rule-download','detour':'Proxy'}],
@@ -256,32 +258,34 @@ def full_client(s,entries,mode,policy='ipv4'):
     {'type':'https','tag':'domestic-doh','server':'223.5.5.5','server_port':443,'path':'/dns-query','tls':{'enabled':True,'server_name':'dns.alidns.com'}},
     {'type':'https','tag':'remote-doh','server':'1.1.1.1','server_port':443,'path':'/dns-query','tls':{'enabled':True,'server_name':'cloudflare-dns.com'},'detour':'Proxy'}],
    'rules':[{'rule_set':'ads','action':'reject'},
-    *domestic_aaaa,
+    *aaaa_rules,
     dns_match('domestic-doh',domain=[s['domain']]),
     dns_match('domestic-doh',domain_suffix=['.cn']),
     dns_match('domestic-doh',rule_set='cn-domain')],
-   'final':'remote-doh','reverse_mapping':True},
+   'final':'remote-doh',**({} if remote_ipv6 else {'strategy':'ipv4_only'}),'reverse_mapping':True},
   'inbounds':inbounds,
   'outbounds':[
    {'type':'selector','tag':'Proxy','outbounds':['Auto',*tags],'default':'Auto','interrupt_exist_connections':True},
    {'type':'urltest','tag':'Auto','outbounds':tags,'url':'https://www.gstatic.com/generate_204','interval':'3m','tolerance':100,'interrupt_exist_connections':False},
    *nodes,{'type':'direct','tag':'direct-cn','domain_resolver':domestic_resolver},
-   {'type':'direct','tag':'direct','domain_resolver':{'server':'remote-doh'}}],
-  'route':{'auto_detect_interface':True,'default_domain_resolver':'remote-doh','default_http_client':'rule-download',
+   {'type':'direct','tag':'direct','domain_resolver':remote_resolver}],
+  'route':{'auto_detect_interface':True,'default_domain_resolver':remote_resolver,'default_http_client':'rule-download',
    'rules':[{'action':'sniff'}, {'port':53,'action':'hijack-dns'}, {'protocol':'dns','action':'hijack-dns'},
     {'rule_set':'ads','action':'reject'},
     route_match('direct',ip_is_private=True),
+    # No remote IPv6: reject public IPv6 before forced proxy. Private LAN stays direct.
+    *([] if remote_ipv6 else [reject6]),
     *force_rules,
-    *domestic_v6_guard,
+    *domestic_guards,
     route_match('direct-cn',domain_suffix=['.cn']),
     route_match('direct-cn',rule_set='cn-domain'),
     route_match('Proxy',rule_set='foreign-domain'),
-    {'action':'resolve','server':'remote-doh'},
-    *cn_ip_v6_guard,
-    route_match('direct',rule_set='cn-ip')],
+    resolve_remote,
+    *cn_ip_guard,
+    route_match('direct-cn',rule_set='cn-ip')],
    'rule_set':[rs('ads','sing-geosite','geosite-category-ads-all'),rs('cn-domain','sing-geosite','geosite-cn'),rs('foreign-domain','sing-geosite','geosite-geolocation-!cn'),rs('cn-ip','sing-geoip','geoip-cn')],
    'final':'Proxy'},
-  'experimental':{'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']+'-'+mode+'-'+policy}}
+  'experimental':{'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']+'-'+mode+('-remote-dual' if remote_ipv6 else '-ipv4-only')}}
  }
 
 if cmd=='init':
@@ -308,6 +312,9 @@ elif cmd=='rules':
  for p in s['enabled']: print(str(s['ports'][p])+('/udp' if p=='hysteria2' else '/tcp'))
 elif cmd=='refresh':
  s=read(S); h=s['domain']; validate(s); c=read(C); entries=[]
+ assert len(args)==4 and args[1] in ('auto','on','off') and args[2] in ('0','1')
+ ipv6_mode,ipv6_result,ipv6_reason=args[1:]; remote_ipv6=ipv6_result=='1'
+ policy={'mode':ipv6_mode,'remote_ipv6':remote_ipv6,'reason':ipv6_reason,'generated_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}
  for i in c['inbounds']:
   p=i['type']; port=i['listen_port']; password=i['users'][0]['password']; name=names[p]+'-'+h
   o={'type':p,'tag':p+'-out','server':h,'server_port':port,'password':password,'tls':{'enabled':True,'server_name':h,'insecure':False}}
@@ -316,11 +323,12 @@ elif cmd=='refresh':
   uri=f'{p}://{quote(password,safe="")}@{h}:{port}{path}?{urlencode(q)}#{quote(name)}'
   entries.append((name,o,uri))
  out={'outbounds':[e[1] for e in entries]}; links='\n'.join(e[2] for e in entries)+'\n'
- profiles={profile_name(stem,policy):full_client(s,entries,mode,policy)
-           for stem,mode in PROFILE_MODES for policy in IP_POLICIES}
+ profiles={stem+'.json':full_client(s,entries,mode,remote_ipv6) for stem,mode in PROFILE_MODES}
  put(D/'outbounds.json',out); put(D/'links.txt',links)
  for filename,profile in profiles.items(): put(D/filename,profile)
- if not s['panel']: sys.exit(0)
+ for filename in LEGACY_PROFILES: (D/filename).unlink(missing_ok=True)
+ if not s['panel']:
+  put(D/'client-ipv6.status.json',policy); sys.exit(0)
  gid=grp.getgrnam(args[0]).gr_gid; e=html.escape; cards=[]
  for n,(name,o,uri) in enumerate(entries):
   svg=subprocess.run(['qrencode','-t','SVG','-o','-','-l','M','-m','4'],input=uri.encode(),stdout=subprocess.PIPE,check=True).stdout
@@ -330,23 +338,77 @@ elif cmd=='refresh':
  token=(D/'subscription.token').read_text().strip() if (D/'subscription.token').exists() else ''
  sub=f'<p>订阅地址（相当于密码，请勿分享）</p><textarea id="sub" readonly>https://{e(h)}:{s["panel_port"]}/sub/{e(token)}</textarea><button data-copy="sub">复制订阅</button>' if token else ''
  page='''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box 配置</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head><body><main><h1>sing-box 客户端配置</h1><p>使用 Shadowrocket 扫码或手动导入。请勿分享二维码或链接。</p><div class="downloads"><h2>选择客户端配置</h2><p>目标内核 1.14+，兼顾 1.15+。按设备与使用习惯选择一种配置即可，不需要同时运行多份配置。</p>
-<div class="table-scroll" tabindex="0" role="region" aria-label="客户端配置对比"><table><thead><tr><th scope="col">接入方式</th><th scope="col">TUN</th><th scope="col">7891</th><th scope="col">7892</th><th scope="col">国内仅 IPv4（推荐）</th><th scope="col">国内 IPv4 优先</th><th scope="col">双栈</th></tr></thead><tbody>
-<tr><th scope="row">综合模式<small>系统接管 + 本地代理</small></th><td>支持</td><td>支持</td><td>支持</td><td><a href="/client.json" download>下载 JSON</a></td><td><a href="/client-ipv4-first.json" download>下载 JSON</a></td><td><a href="/client-dual.json" download>下载 JSON</a></td></tr>
-<tr><th scope="row">纯 TUN<small>SFM / SFI / SFA</small></th><td>支持</td><td>—</td><td>—</td><td><a href="/client-tun.json" download>下载 JSON</a></td><td><a href="/client-tun-ipv4-first.json" download>下载 JSON</a></td><td><a href="/client-tun-dual.json" download>下载 JSON</a></td></tr>
-<tr><th scope="row">纯 Mixed<small>ZeroOmega / 开发工具</small></th><td>—</td><td>支持</td><td>支持</td><td><a href="/client-mixed.json" download>下载 JSON</a></td><td><a href="/client-mixed-ipv4-first.json" download>下载 JSON</a></td><td><a href="/client-mixed-dual.json" download>下载 JSON</a></td></tr>
+<div class="table-scroll" tabindex="0" role="region" aria-label="客户端配置对比"><table><thead><tr><th scope="col">接入方式</th><th scope="col">TUN</th><th scope="col">7891</th><th scope="col">7892</th><th scope="col">完整配置（自动适配 IPv6）</th></tr></thead><tbody>
+<tr><th scope="row">综合模式<small>系统接管 + 本地代理</small></th><td>支持</td><td>支持</td><td>支持</td><td><a href="/client.json" download>下载 JSON</a></td></tr>
+<tr><th scope="row">纯 TUN<small>SFM / SFI / SFA</small></th><td>支持</td><td>—</td><td>—</td><td><a href="/client-tun.json" download>下载 JSON</a></td></tr>
+<tr><th scope="row">纯 Mixed<small>ZeroOmega / 开发工具</small></th><td>—</td><td>支持</td><td>支持</td><td><a href="/client-mixed.json" download>下载 JSON</a></td></tr>
 </tbody></table></div><p><a href="/outbounds.json" download>下载 outbounds.json</a>（仅节点片段，供合并到已有配置，不是完整可运行配置）。</p>
-<div class="notes"><h3>IP 策略说明</h3><p><strong>国内仅 IPv4（默认推荐）：</strong>对已识别的国内域名 AAAA 查询返回空结果；国内域名直连解析仅用 IPv4，并拒绝匹配国内直连规则的 IPv6 连接。适合 IPv6 不可用或出现 no route to host 的网络。IPv6-only 国内服务可能无法使用。</p><p><strong>国内 IPv4 优先：</strong>保留 A/AAAA 查询，国内直连出站自己解析域名时优先 IPv4；应用直接连接 IPv6 时仍可能失败。</p><p><strong>双栈：</strong>国内域名允许 IPv4 和 IPv6，不限制直连解析地址族，适合 IPv6 正常的网络。</p><p>所有版本都保留国外加密 DNS、原有代理分流和 VPS 自身域名的 IPv4 启动解析；带 TUN 的版本继续接管 IPv4 和 IPv6。私有 IP 直连及 7892 强制代理规则优先。IP 策略依赖规则库识别，不能将已缓存或写死的 IPv6 地址转换为 IPv4，也无法控制应用自带 DNS 的全部行为。切换配置后建议清理客户端 DNS 缓存。</p></div>
-<div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：自动分流（国内直连、国外代理）。<br><code>7892</code>：公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理及已识别的私有 IP 例外。DNS 仍使用共同的分流规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
+<div class="notes"><h3>国内 IPv4 / 国外自适应 DNS</h3><p><strong>当前国外策略：'''+('IPv4 + IPv6（双栈）' if remote_ipv6 else '仅 IPv4')+'''</strong>；模式：'''+e(ipv6_mode)+'''；依据：'''+e(ipv6_reason)+'''。配置生成时间（UTC）：'''+e(policy['generated_at'])+'''。</p><p>国内域名及 VPS 自身域名仅解析 IPv4；国内 AAAA 查询返回空结果。国外域名通过代理解析，当 VPS 的 IPv6 HTTPS 检测成功时允许 AAAA，否则全部公网 AAAA 查询返回空结果，并拒绝公网 IPv6 目标。国内 IPv6 直连仍受限制；7892 强制代理在 VPS 支持时允许 IPv6。TUN 始终接管双栈，私有 IP 保持直连。</p><p>检测仅代表生成时的连通性，不能保证所有 IPv6 目标均可达。手动 on/off 可覆盖检测。网络变化后执行 <code>sing-box-manager client refresh</code>，重新下载并导入。应用缓存、内置 DoH、HTTPS/SVCB 地址提示及未被接管的流量不一定受 DNS 规则控制。</p></div>
+<div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：自动分流（国内直连、国外代理）。<br><code>7892</code>：公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理、已识别的私有 IP 及 VPS 不支持 IPv6 时的公网 IPv6 拒绝规则例外。DNS 仍使用共同的分流规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
  css='''*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182438;font:15px/1.6 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:24px}article{background:white;border:1px solid #dce2e9;border-radius:12px;padding:18px;min-width:0}h2{font-size:20px;overflow-wrap:anywhere}.qr{display:block;width:208px;max-width:100%;margin:auto}input,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;overflow-wrap:anywhere}button{padding:7px 10px;margin:5px 5px 8px 0;background:#245579;color:white;border:0;border-radius:5px;cursor:pointer}a{color:#245579}.downloads{background:#fff;border:1px solid #dce2e9;border-radius:12px;padding:18px}.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:left;padding:10px;border-bottom:1px solid #dce2e9;vertical-align:top}thead{background:#eef3f8}th small{display:block;color:#65758a;font-weight:400}.notes h3{margin-bottom:4px}code{background:#eef3f8;padding:2px 4px;border-radius:4px}footer{margin-top:24px;color:#65758a}'''
  js='''document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.copy||b.dataset.toggle;if(!id)return;const el=document.getElementById(id);if(b.dataset.toggle){el.type=el.type==='password'?'text':'password';return}try{await navigator.clipboard.writeText(el.value);document.getElementById('status').textContent='已复制'}catch{document.getElementById('status').textContent='请手动复制'}});'''
  for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out),*profiles.items()]: put(W/name,data,0o640,gid)
+ for filename in LEGACY_PROFILES: (W/filename).unlink(missing_ok=True)
  # This file stays outside web root, and is readable only by the nginx group.
  if token: put(W.parent/'sing-box-manager-subscription',base64.b64encode(links.encode()).decode()+'\n',0o640,gid)
+ put(D/'client-ipv6.status.json',policy)
 else: raise ValueError(cmd)
 PY
 }
 runhelper(){ local cmd=$1; shift; helper "$cmd" "$D" "$WEB" "$@"; }
-refresh(){ runhelper refresh "$NGROUP" || return 1; if [[ $(state panel) == True ]] && command -v restorecon >/dev/null; then restorecon -RF "$WEB" || return 1; if [[ -e /var/www/sing-box-manager-subscription ]]; then restorecon -F /var/www/sing-box-manager-subscription || return 1; fi; fi; }
+# Real IPv6 TLS connections, fixed resolver addresses; never use environment proxies or curlrc.
+# A positive result proves at least one public HTTPS destination is reachable, not every IPv6 route.
+probe_ipv6(){
+ local host addr path code
+ for host in cloudflare-dns.com dns.google; do
+  case $host in
+   cloudflare-dns.com) addr=2606:4700:4700::1111; path='/dns-query?name=example.com&type=A';;
+   dns.google) addr=2001:4860:4860::8888; path='/resolve?name=example.com&type=A';;
+  esac
+  log "Testing VPS IPv6 HTTPS: $host ($addr)"
+  if code=$(curl -q -6 --noproxy '*' --proto '=https' --silent --show-error --fail \
+    --connect-timeout 3 --max-time 5 --resolve "$host:443:[$addr]" \
+    --header 'Accept: application/dns-json' --output /dev/null --write-out '%{http_code}' \
+    "https://$host$path") && [[ $code == 200 ]]; then
+   log "VPS IPv6 HTTPS reachable: $host"; return 0
+  fi
+ done
+ warn 'No successful IPv6 HTTPS probe; using conservative IPv4 fallback in auto mode.'; return 1
+}
+ipv6_mode(){
+ local mode=auto
+ if [[ -f $D/client-ipv6.mode ]]; then mode=$(cat "$D/client-ipv6.mode") || return 1; fi
+ case $mode in auto|on|off) printf '%s\n' "$mode";; *) warn 'Invalid client-ipv6.mode; use auto, on or off.'; return 1;; esac
+}
+refresh(){
+ local mode result=0 reason
+ mode=$(ipv6_mode) || return 1
+ case $mode in
+  auto) if probe_ipv6; then result=1; reason='IPv6 HTTPS probe succeeded'; else reason='IPv6 HTTPS probes failed'; fi;;
+  on) result=1; reason='Manual override: IPv6 enabled (not tested)';;
+  off) reason='Manual override: IPv6 disabled';;
+ esac
+ log "Generating clients: domestic IPv4; remote IPv6=$result (mode=$mode)"
+ runhelper refresh "$NGROUP" "$mode" "$result" "$reason" || return 1
+ if [[ $(state panel) == True ]] && command -v restorecon >/dev/null; then
+  restorecon -RF "$WEB" || return 1
+  if [[ -e /var/www/sing-box-manager-subscription ]]; then restorecon -F /var/www/sing-box-manager-subscription || return 1; fi
+ fi
+}
+client_ipv6(){
+ local action=${1:-status} tmp mode
+ [[ $# -le 1 ]] || fail 'Usage: client ipv6 [status|test|auto|on|off]'
+ case $action in
+  status) mode=$(ipv6_mode) || return 1; printf 'Configured mode: %s\n' "$mode"; if [[ -s $D/client-ipv6.status.json ]]; then cat "$D/client-ipv6.status.json"; else echo 'No generated IPv6 status yet. Run client refresh.'; fi;;
+  test) if probe_ipv6; then echo 'VPS IPv6 HTTPS: reachable (profiles unchanged).'; else echo 'VPS IPv6 HTTPS: not confirmed (profiles unchanged).'; return 1; fi;;
+  auto|on|off)
+   tmp=$(mktemp "$D/.ipv6-mode.XXXXXX") || return 1
+   printf '%s\n' "$action" > "$tmp" && mv -f "$tmp" "$D/client-ipv6.mode" || { rm -f "$tmp"; return 1; }
+   if ! refresh; then fail 'IPv6 preference saved, but refresh failed; retry client refresh. Check generated files before downloading.'; fi
+   log 'Client policy and files refreshed; proxy not restarted.';;
+  *) fail 'Usage: client ipv6 [status|test|auto|on|off]';;
+ esac
+}
 copy_panel_cert(){
  local h; h=$(state domain)
  install -m 0644 "/etc/letsencrypt/live/$h/fullchain.pem" "$N/fullchain.pem.new"
@@ -439,11 +501,7 @@ panel_open() (
  copy_panel_cert; refresh; nginx_conf
  firewall "$p/tcp"
  systemctl start "$PANEL"; wait_active "$PANEL" || fail 'Panel did not start.'
- local stem suffix
- local paths=(/ /outbounds.json)
- for stem in client client-tun client-mixed; do
-  for suffix in '' -ipv4-first -dual; do paths+=("/$stem$suffix.json"); done
- done
+ local paths=(/ /outbounds.json /client.json /client-tun.json /client-mixed.json)
  for path in "${paths[@]}"; do
   code=$(curl -q -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p$path")
   [[ $code == 401 ]] || fail "Panel authentication check failed ($path: $code)."
@@ -609,7 +667,7 @@ EOF
 backup(){
  managed; install -d -m 0700 "$BACK"
  local path; path=$(mktemp -d "$BACK/$(date +%Y%m%d-%H%M%S)-XXXXXX")
- cp -p "$S" "$C" "$path/"; readlink "$BIN/current" > "$path/version.txt"; chmod 0600 "$path/"*
+ cp -p "$S" "$C" "$path/"; [[ ! -f $D/client-ipv6.mode ]] || cp -p "$D/client-ipv6.mode" "$path/"; readlink "$BIN/current" > "$path/version.txt"; chmod 0600 "$path/"*
  printf '%s\n' "$path"
 }
 apply_candidate(){
@@ -854,7 +912,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.10 ===
+=== sing-box Manager v2.0.12 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -868,7 +926,7 @@ menu(){
 21 Diagnostics             22 Uninstall
 23 Update manager          24 Rollback manager
 25 Check manager update    26 Open temporary panel
-27 Close panel
+27 Close panel              28 Client IPv6 policy
  0 Exit
 EOF
  local n p v; read -rp 'Select: ' n
@@ -883,7 +941,7 @@ EOF
  17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
  18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
  19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
- 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 0) return;; *) fail 'Invalid option.';;
+ 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 28) read -rp 'IPv6 policy (status/test/auto/on/off; blank=status): ' v; dispatch client ipv6 "${v:-status}";; 0) return;; *) fail 'Invalid option.';;
  esac
 }
 dispatch(){
@@ -893,11 +951,12 @@ dispatch(){
   start|stop|restart) managed; systemctl "$cmd" "$UNIT";;
   logs) managed; journalctl -u "$UNIT" -f;;
   client) managed; case ${1:-info} in
-    info) cat "$D/links.txt"; printf '\nClient profiles (core 1.14+):\n'; local stem suffix missing=0; for stem in client client-tun client-mixed; do for suffix in '' -ipv4-first -dual; do printf '  %s/%s%s.json\n' "$D" "$stem" "$suffix"; [[ -s $D/$stem$suffix.json ]] || missing=1; done; done; printf '  %s/outbounds.json  Node fragment only\n\nDefault: domestic IPv4 only; -ipv4-first: domestic IPv4 preferred; -dual: dual stack.\n' "$D"; [[ $missing == 0 ]] || echo 'Run sing-box-manager client refresh to generate all profiles.';;
-    full|tun|mixed) [[ $# -le 2 ]] || fail 'Usage: client <full|tun|mixed> [ipv4|ipv4-first|dual]'; local profile=client suffix=''; case $1 in tun) profile=client-tun;; mixed) profile=client-mixed;; esac; case ${2:-ipv4} in ipv4) ;; ipv4-first) suffix=-ipv4-first;; dual) suffix=-dual;; *) fail 'IP policy: ipv4, ipv4-first, or dual';; esac; profile="$profile$suffix.json"; [[ -s $D/$profile ]] || fail 'Run client refresh first.'; cat "$D/$profile";;
+    info) cat "$D/links.txt"; printf '\nClient profiles (core 1.14+, domestic IPv4 / adaptive remote IPv6):\n'; local stem missing=0; for stem in client client-tun client-mixed; do printf '  %s/%s.json\n' "$D" "$stem"; [[ -s $D/$stem.json ]] || missing=1; done; printf '  %s/outbounds.json  Node fragment only\n' "$D"; [[ $missing == 0 ]] || echo 'Run sing-box-manager client refresh to generate all profiles.'; client_ipv6 status;;
+    full|tun|mixed) [[ $# == 1 ]] || fail 'Usage: client <full|tun|mixed> (adaptive remote IPv6; use client ipv6 to set policy)'; local profile=client; case $1 in tun) profile=client-tun;; mixed) profile=client-mixed;; esac; profile="$profile.json"; [[ -s $D/$profile ]] || fail 'Run client refresh first.'; cat "$D/$profile";;
     outbounds) cat "$D/outbounds.json";;
+    ipv6) shift; client_ipv6 "$@";;
     refresh) refresh; log 'Client files refreshed (proxy not restarted).';;
-    *) fail 'client [info|outbounds|refresh] | client <full|tun|mixed> [ipv4|ipv4-first|dual]';;
+    *) fail 'client [info|outbounds|refresh|ipv6] | client <full|tun|mixed>';;
    esac;;
   self-update) [[ $# -le 1 ]] || fail 'Usage: self-update [--check|--force]'; manager_self_change "$cmd" "${1:-}";;
   self-rollback) [[ $# == 0 ]] || fail 'Usage: self-rollback'; manager_self_change "$cmd";;
