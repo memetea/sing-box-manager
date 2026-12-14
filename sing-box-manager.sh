@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.4 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.6 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -9,6 +9,8 @@ N=/etc/nginx/sing-box-manager
 WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
+SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
+MANAGER_VERSION=2.0.6
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -22,13 +24,17 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.4
+sing-box-manager v2.0.6
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|full|outbounds|refresh]  (full profile targets client core 1.14+)
   update [version] | rollback [version] | versions
-  password <trojan|hysteria2|anytls> [--prompt|--random|PASSWORD]
-    Default: random; --prompt: hidden input (blank=random).
+  self-update | self-rollback       (manager script only, no service restart)
+  --version                         (manager version)
+  password [trojan|hysteria2|anytls|all] [--prompt|--random|PASSWORD]
+    No protocol or all alone: prompt for a shared password.
+    Single protocol alone: random (unchanged); --prompt: hidden input (blank=random).
+    all updates every protocol, including disabled ones.
   port <protocol> <port> | protocol <protocol> <on|off>
   panel info|refresh|password|start|stop
   subscription on|off|rotate|info
@@ -44,6 +50,7 @@ Install environment: TROJAN_PORT=443 HY2_PORT=443 ANYTLS_PORT=8443
 No Docker, no automatic firewall activation, no automatic binary upgrades.
 EOF
 }
+[[ ${1:-} != --version ]] || { printf "sing-box-manager v%s\n" "$MANAGER_VERSION"; exit; }
 [[ ${1:-} != help && ${1:-} != --help ]] || { usage; exit; }
 [[ $EUID == 0 ]] || fail 'Run as root.'
 . /etc/os-release
@@ -240,11 +247,12 @@ if cmd=='init':
  s={'domain':h,'email':email,'ports':dict(zip(P,map(int,(t,hy,a)))),'panel_port':int(p),'enabled':enabled.split(','),'panel':panel=='1','passwords':{x:secrets.token_hex(24) for x in P}}
  c=config(s); put(S,s); put(C,c)
 elif cmd=='candidate':
- action,p,value=args; s=read(S); assert p in P
+ action,p,value=args; s=read(S); assert p in P or (action=='password' and p=='all')
  if action=='port': s['ports'][p]=int(value)
  elif action=='password':
   assert value in ('random','custom')
-  s['passwords'][p]=os.fdopen(3).read().removesuffix('\n') if value=='custom' else secrets.token_hex(24)
+  password=os.fdopen(3).read().removesuffix('\n') if value=='custom' else secrets.token_hex(24)
+  for target in (P if p=='all' else (p,)): s['passwords'][target]=password
  elif action=='protocol':
   assert value in ('on','off'); s['enabled']=[x for x in P if (x==p and value=='on') or (x!=p and x in s['enabled'])]
  else: raise ValueError(action)
@@ -527,10 +535,15 @@ apply_candidate(){
 }
 change(){
  managed; local action=$1 p=${2:-} v=${3:-} confirm
- [[ $p == trojan || $p == hysteria2 || $p == anytls ]] || fail 'Invalid protocol.'
+ if [[ $action == password ]]; then
+  p=${p:-all}
+  p=${p,,}
+  if [[ $p == all && -z $v ]]; then v=--prompt; fi
+ fi
+ [[ $p == trojan || $p == hysteria2 || $p == anytls || ( $action == password && $p == all ) ]] || fail 'Invalid protocol.'
  if [[ $action == port ]]; then port_ok "$v" || fail 'Invalid port.'; fi
  if [[ $action == password ]]; then
-  (( $# <= 3 )) || fail 'Usage: password PROTOCOL [--prompt|--random|PASSWORD]'
+  (( $# <= 3 )) || fail 'Usage: password [trojan|hysteria2|anytls|all] [--prompt|--random|PASSWORD]'
   if [[ $v == --prompt ]]; then
    read -rsp 'New password (blank=random): ' v || fail 'Cannot read password.'; echo >&2
    if [[ -n $v ]]; then
@@ -635,9 +648,73 @@ uninstall(){
  systemctl daemon-reload
  log 'Removed manager. Backups, certificates, dependencies, added firewall/SELinux rules and current live sysctl values intentionally retained.'
 }
+# Self-management: fixed upstream, no sourcing or execution of downloaded code.
+manager_file_version(){
+ local first second
+ { IFS= read -r first && IFS= read -r second; } < "$1" || return 1
+ [[ $first == '#!/usr/bin/env bash' ]] || return 1
+ [[ $second =~ ^\#\ sing-box\ Manager\ ([0-9]+\.[0-9]+\.[0-9]+)\  ]] || return 1
+ printf '%s\n' "${BASH_REMATCH[1]}"
+}
+manager_file_check(){
+ local f=$1 size
+ [[ -f $f && ! -L $f && -s $f ]] || return 1
+ size=$(stat -c %s -- "$f") || return 1
+ (( size <= 1048576 )) || return 1
+ manager_file_version "$f" >/dev/null || return 1
+ env -u BASH_ENV -u ENV bash --noprofile --norc -n "$f" || return 1
+}
+manager_self_change() (
+ local action=$1 current previous="${SELF}.previous" stage save oldver newver
+ # The caller already holds the global manager lock. Refuse symlinks.
+ [[ -f $SELF && ! -L $SELF ]] || fail "No regular installed manager at $SELF. Download and install it first."
+ [[ $(stat -c %u -- "$SELF") == 0 ]] || fail 'Installed manager is not root-owned.'
+ [[ ! -L $previous && ( ! -e $previous || -f $previous ) ]] || fail 'Unsafe manager backup path.'
+ current=$SELF
+ manager_file_check "$current" || fail 'Installed manager does not pass validation.'
+ oldver=$(manager_file_version "$current")
+ stage=$(mktemp -- "${SELF}.new.XXXXXXXX") || fail 'Cannot create staging file.'
+ save=''
+ trap 'rm -f -- "$stage"; if [[ -n $save ]]; then rm -f -- "$save"; fi' EXIT
+ trap 'exit 130' INT
+ trap 'exit 143' TERM
+ case $action in
+  self-update)
+   log "Checking manager upstream ($oldver installed)"
+   curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+     --connect-timeout 10 --max-time 60 --retry 2 --max-filesize 1048576 \
+     --output "$stage" "$SELF_URL" || fail 'Download failed; installed manager unchanged.'
+   ;;
+  self-rollback)
+   [[ -f $previous && ! -L $previous && $(stat -c %u -- "$previous") == 0 ]] || fail "No root-owned rollback file at $previous."
+   cp -- "$previous" "$stage" || fail 'Cannot read rollback file.'
+   ;;
+  *) fail 'Unknown self-management operation.';;
+ esac
+ manager_file_check "$stage" || fail 'Candidate failed manager header, size or Bash syntax validation; installed manager unchanged.'
+ newver=$(manager_file_version "$stage")
+ if cmp -s -- "$current" "$stage"; then log "Already at manager v$oldver (identical file)."; return 0; fi
+ if [[ $action == self-update ]]; then
+  [[ $newver != "$oldver" ]] || fail 'Upstream changed without a version bump; refusing replacement.'
+  [[ $(printf '%s\n%s\n' "$oldver" "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Upstream version is older; refusing downgrade.'
+ fi
+ # Both staging files are in the same directory as the executable; rename is atomic.
+ save=$(mktemp -- "${SELF}.backup.XXXXXXXX") || fail 'Cannot create backup staging file.'
+ cp -- "$current" "$save" || fail 'Cannot back up current manager.'
+ chown root:root "$stage" "$save"
+ chmod 0755 "$stage"; chmod 0600 "$save"
+ if command -v selinuxenabled >/dev/null && selinuxenabled; then
+  chcon --reference="$current" "$stage" "$save" || fail 'Cannot preserve SELinux context.'
+ fi
+ mv -fT -- "$save" "$previous" || fail 'Cannot publish manager backup.'
+ mv -fT -- "$stage" "$SELF" || fail 'Cannot activate manager; previous copy retained.'
+ log "Manager v$oldver -> v$newver. Backup: $previous"
+ log 'Proxy, panel, TLS and client files unchanged. No services restarted.'
+ if [[ $action == self-update ]]; then log 'Run client refresh separately if the new version changes client generation.'; fi
+)
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.4 ===
+=== sing-box Manager v2.0.6 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -649,13 +726,14 @@ menu(){
 17 TLS certificate         18 TCP congestion algorithm
 19 Backup config           20 Restore config
 21 Diagnostics             22 Uninstall
+23 Update manager          24 Rollback manager
  0 Exit
 EOF
  local n p v; read -rp 'Select: ' n
  case $n in
  1) install_all;; 2) status;; 3) dispatch start;; 4) dispatch stop;; 5) dispatch restart;; 6) dispatch logs;; 7) dispatch client;;
  8) read -rp 'Version (blank=latest): ' v; dispatch update "${v:-latest}";; 9) read -rp 'Version (blank=previous): ' v; dispatch rollback "$v";;
- 10) read -rp 'Protocol (trojan/hysteria2/anytls): ' p; change password "$p" --prompt;;
+ 10) read -rp 'Protocol (trojan/hysteria2/anytls/all; blank=all): ' p || fail 'Cannot read protocol.'; change password "${p:-all}" --prompt;;
  11) read -rp 'Protocol: ' p; read -rp 'New port: ' v; change port "$p" "$v";;
  12) read -rp 'Protocol: ' p; read -rp 'on/off: ' v; change protocol "$p" "$v";;
  13) panel_cmd info;; 14) panel_cmd refresh;; 15) panel_cmd password;;
@@ -663,7 +741,7 @@ EOF
  17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
  18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
  19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
- 21) doctor;; 22) uninstall;; 0) return;; *) fail 'Invalid option.';;
+ 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 0) return;; *) fail 'Invalid option.';;
  esac
 }
 dispatch(){
@@ -679,6 +757,7 @@ dispatch(){
     refresh) refresh; log 'Client files refreshed (proxy not restarted).';;
     *) fail 'client [info|full|outbounds|refresh]';;
    esac;;
+  self-update|self-rollback) [[ $# == 0 ]] || fail "Usage: $cmd"; manager_self_change "$cmd";;
   update) managed; local v; v=$(fetch_version "${1:-latest}") || fail 'Download failed.'; version_change "$v";;
   rollback) managed; local v=${1:-}; if [[ -z $v && -f $D/previous-version ]]; then v=$(cat "$D/previous-version"); fi; version_change "${v#v}";;
   versions) managed; ls -1 "$BIN/versions"; echo "Current: $(readlink "$BIN/current")";;
