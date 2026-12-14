@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.13 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.14 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,13 +10,15 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.13
+MANAGER_VERSION=2.0.14
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
 PANEL=sing-box-manager-panel.service
 PANEL_DROPIN=/etc/systemd/system/$PANEL.d/90-on-demand.conf
 TIMER=sing-box-manager-renew.timer
+TRAFFIC=sing-box-manager-traffic.service
+PROFILE_WEB=/var/www/sing-box-manager-profiles
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/91-sing-box-manager
 SYS=/etc/sysctl.d/99-sing-box-manager.conf
 PROTO=(trojan hysteria2 anytls)
@@ -25,7 +27,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.13
+sing-box-manager v2.0.14
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
@@ -49,7 +51,14 @@ sing-box-manager v2.0.13
   panel info|refresh|open [minutes]|close
     start=open; stop=close; password=open (new temporary password).
     Default 15 minutes; allowed 1-120. No boot startup.
-  subscription on|off|rotate|info
+  subscription on|off|rotate|info  (legacy Shadowrocket, default account)
+  user init | list | add NAME | disable NAME | enable NAME | password NAME
+    init: migrate legacy account without changing passwords; enable local API and collector.
+    Named users have separate random credentials; disable revokes proxy and profile access.
+  profile on|off|rotate|revoke|info [NAME]  (default: user)
+  profile open [minutes] | close | status (shared temporary HTTPS panel)
+  traffic [NAME] | traffic status | traffic logs
+    Best-effort native API v4 accounting; UTC days; bytes, not provider billing.
   cert info|renew|test
   congestion [bbr|cubic]
   backup | restore <backup-directory> | uninstall
@@ -203,15 +212,39 @@ def validate(s):
  tcp=[s['ports'][p] for p in s['enabled'] if p!='hysteria2']+([s['panel_port']] if s['panel'] else [])
  assert len(tcp)==len(set(tcp)), 'TCP port collision'
  assert set(s['passwords'])==set(P) and all(isinstance(x,str) and re.fullmatch(r'[!-~]{8,128}',x) for x in s['passwords'].values()), 'Password must be 8-128 printable ASCII characters without spaces'
+def accounts(s):
+ return {'user':{'passwords':s['passwords'],'enabled':True,**s.get('legacy_profile',{})},**s.get('accounts',{})}
+def check_accounts(s):
+ ac=s.get('accounts',{}); assert isinstance(ac,dict) and len(ac)<=100
+ assert 'user' not in ac
+ seen={p:set() for p in P}; tokens=set()
+ for name,u in accounts(s).items():
+  assert re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}',name), 'Invalid user name'
+  assert type(u['enabled'])==bool and type(u.get('profile',False))==bool
+  assert set(u['passwords'])==set(P)
+  for p,pw in u['passwords'].items():
+   assert re.fullmatch(r'[!-~]{8,128}',pw) and pw not in seen[p], 'Invalid or duplicate password within protocol'
+   seen[p].add(pw)
+  token=u.get('token','')
+  if token:
+   assert re.fullmatch(r'[a-f0-9]{64}',token) and token not in tokens,'Invalid or duplicate token'
+   tokens.add(token)
+  assert not u.get('profile') or token,'Missing profile token'
+ if 'accounting' in s:
+  a=s['accounting']; assert a['port']==10085 and re.fullmatch(r'[a-f0-9]{64}',a['secret'])
 def config(s):
+ check_accounts(s)
  validate(s); h=s['domain']; tls={'enabled':True,'certificate_path':f'/etc/letsencrypt/live/{h}/fullchain.pem','key_path':f'/etc/letsencrypt/live/{h}/privkey.pem'}
  ins=[]
  for p in P:
   if p not in s['enabled']: continue
-  i={'type':p,'tag':p+'-in','listen':'0.0.0.0','listen_port':s['ports'][p],'users':[{'name':'user','password':s['passwords'][p]}],'tls':tls}
+  i={'type':p,'tag':p+'-in','listen':'0.0.0.0','listen_port':s['ports'][p],'users':[{'name':name,'password':u['passwords'][p]} for name,u in accounts(s).items() if u['enabled']],'tls':tls}
   if p=='hysteria2': i['ignore_client_bandwidth']=True
   ins.append(i)
- return {'log':{'level':'warn','timestamp':True},'inbounds':ins,'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}}
+ result={'log':{'level':'warn','timestamp':True},'inbounds':ins,'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}}
+ if 'accounting' in s:
+  result['services']=[{'type':'api','tag':'manager-api','listen':'127.0.0.1','listen_port':s['accounting']['port'],'secret':s['accounting']['secret'],'dashboard':False}]
+ return result
 PROFILE_MODES=(('client','combined'),('client-tun','tun'),('client-mixed','mixed'))
 # Obsolete profiles from v2.0.10: remove only these exact managed filenames.
 LEGACY_PROFILES=tuple(stem+suffix+'.json' for stem,mode in PROFILE_MODES for suffix in ('-ipv4-first','-dual'))
@@ -296,10 +329,110 @@ def full_client(s,entries,mode,remote_ipv6):
   'experimental':{'clash_api':{'default_mode':'Rule'},'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']+'-'+mode+('-remote-dual' if remote_ipv6 else '-ipv4-only')}}
  }
 
+def user_entries(s,c,username):
+ h=s['domain']; entries=[]
+ for i in c['inbounds']:
+  p=i['type']; port=i['listen_port']; matches=[u for u in i['users'] if u['name']==username]
+  assert len(matches)==1,'User missing from actual server config'
+  password=matches[0]['password']; name=names[p]+'-'+h
+  o={'type':p,'tag':p+'-out','server':h,'server_port':port,'password':password,'tls':{'enabled':True,'server_name':h,'insecure':False}}
+  q={'sni':h,'insecure':'0'} if p!='trojan' else {'sni':h,'security':'tls','allowInsecure':'0'}
+  path='/' if p!='trojan' else ''
+  uri=f'{p}://{quote(password,safe="")}@{h}:{port}{path}?{urlencode(q)}#{quote(name)}'
+  entries.append((name,o,uri))
+ return entries
+
+def publish_profiles(s,c,remote_ipv6,gid):
+ import shutil
+ target=W.parent/'sing-box-manager-profiles'
+ stage=pathlib.Path(tempfile.mkdtemp(prefix='.sbm-profiles-',dir=W.parent)); old=None
+ try:
+  os.chown(stage,0,gid); stage.chmod(0o750)
+  base=stage/'profile'; base.mkdir(mode=0o750); os.chown(base,0,gid)
+  for name,u in accounts(s).items():
+   if not (u['enabled'] and u.get('profile')): continue
+   path=base/u['token']; path.mkdir(mode=0o750); os.chown(path,0,gid)
+   entries=user_entries(s,c,name)
+   for stem,mode in PROFILE_MODES:
+    obj=full_client(s,entries,mode,remote_ipv6)
+    obj['experimental']['cache_file']['cache_id']+='-'+name
+    put(path/(stem+'.json'),obj,0o640,gid)
+   links='\n'.join(e[2] for e in entries)+'\n'
+   put(path/'shadowrocket.txt',base64.b64encode(links.encode()).decode()+'\n',0o640,gid)
+  # Keep the new tree inaccessible until complete; old tokens disappear on publish.
+  if target.exists():
+   assert target.is_dir() and not target.is_symlink()
+   old=pathlib.Path(tempfile.mkdtemp(prefix='.sbm-retired-',dir=W.parent)); old.rmdir(); os.rename(target,old)
+  try: os.rename(stage,target)
+  except Exception:
+   if old is not None: os.rename(old,target); old=None
+   raise
+ finally:
+  if stage.exists(): shutil.rmtree(stage)
+  if old is not None and old.exists(): shutil.rmtree(old)
+
+def profile_urls(s,name,u):
+ if not (u['enabled'] and u.get('profile')): return []
+ base=f'https://{s["domain"]}:{s["panel_port"]}/profile/{u["token"]}/'
+ return [base+f for f in ('client.json','client-tun.json','client-mixed.json','shadowrocket.txt')]
+
+def account_section(s):
+ if 'accounting' not in s: return ''
+ rows=[]
+ for name,u in accounts(s).items():
+  urls=profile_urls(s,name,u)
+  links=' '.join('<a href="'+html.escape(url,quote=True)+'">'+html.escape(url.rsplit('/',1)[1])+'</a>' for url in urls)
+  rows.append('<tr><td>'+html.escape(name)+'</td><td>'+('启用' if u['enabled'] else '禁用')+'</td><td>'+(links or '未启用订阅')+'</td></tr>')
+ traffic=''
+ try:
+  import sqlite3
+  db=sqlite3.connect('file:'+str(D/'traffic.sqlite3')+'?mode=ro',uri=True,timeout=3)
+  now=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+  for name,up,down,mu,md,tu,td in db.execute('SELECT user,sum(CASE WHEN day=? THEN up ELSE 0 END),sum(CASE WHEN day=? THEN down ELSE 0 END),sum(CASE WHEN day LIKE ? THEN up ELSE 0 END),sum(CASE WHEN day LIKE ? THEN down ELSE 0 END),sum(up),sum(down) FROM daily GROUP BY user ORDER BY user',(now,now,now[:7]+'%',now[:7]+'%')):
+   traffic+='<tr><td>'+html.escape(name)+'</td>'+''.join('<td>%.2f / %.2f</td>'%(a/1024**3,b/1024**3) for a,b in ((up,down),(mu,md),(tu,td)))+'</tr>'
+  db.close()
+ except Exception: pass
+ return '<div class="downloads"><h2>独立用户与远程订阅（仅管理员）</h2><p>每个用户独立代理凭证和订阅 Token。复制对应链接到 SFM Remote Profile；仅面板开放期间可更新。链接含密码权限，请勿分享。</p><div class="table-scroll"><table><tr><th>用户</th><th>状态</th><th>远程配置</th></tr>'+''.join(rows)+'</table></div><h3>流量快照（GiB 上传 / 下载，UTC）</h3><p>生成时快照，非实时；连接事件采集可能漏记，不等同于服务商计费。CLI: sing-box-manager traffic。</p><div class="table-scroll"><table><tr><th>用户</th><th>今日</th><th>本月</th><th>累计</th></tr>'+(traffic or '<tr><td colspan="4">暂无统计</td></tr>')+'</table></div></div>'
+
 if cmd=='init':
  h,email,t,hy,a,p,enabled,panel=args
  s={'domain':h,'email':email,'ports':dict(zip(P,map(int,(t,hy,a)))),'panel_port':int(p),'enabled':enabled.split(','),'panel':panel=='1','passwords':{x:secrets.token_hex(24) for x in P}}
  c=config(s); put(S,s); put(C,c)
+elif cmd=='account-candidate':
+ action=args[0]; s=read(S)
+ if action=='init':
+  assert 'accounting' not in s,'Already initialized'
+  s['accounts']={}; s['accounting']={'port':10085,'secret':secrets.token_hex(32)}
+ else:
+  assert 'accounting' in s,'Run user init first'
+  name=args[1]; assert re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}',name),'Invalid user name'
+  ac=s['accounts']
+  if action=='add':
+   assert name!='user' and name not in ac,'User already exists or reserved'
+   ac[name]={'enabled':True,'passwords':{p:secrets.token_hex(24) for p in P},'profile':True,'token':secrets.token_hex(32)}
+  elif action in ('disable','enable','password'):
+   assert name!='user' and name in ac,'Use legacy password command for user; named user required'
+   if action=='password': ac[name]['passwords']={p:secrets.token_hex(24) for p in P}
+   else: ac[name]['enabled']=action=='enable'
+  elif action in ('on','off','rotate','revoke'):
+   if name=='user': u=s.setdefault('legacy_profile',{})
+   else: assert name in ac,'Unknown user'; u=ac[name]
+   if action=='on':
+    if not u.get('token'): u['token']=secrets.token_hex(32)
+    u['profile']=True
+   elif action=='off': u['profile']=False
+   elif action=='rotate': u['token']=secrets.token_hex(32); u['profile']=True
+   else: u['token']=secrets.token_hex(32); u['profile']=False
+  else: raise ValueError(action)
+ c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
+elif cmd=='account-info':
+ s=read(S); assert 'accounting' in s,'Run user init first'
+ ac=accounts(s); action=args[0]; name=args[1] if len(args)>1 else 'user'
+ if action=='list':
+  for n,u in ac.items(): print(n, 'enabled' if u['enabled'] else 'disabled', 'profile on' if u.get('profile') else 'profile off',sep='\t')
+ elif action=='info':
+  assert name in ac,'Unknown user'; urls=profile_urls(s,name,ac[name]); print('\n'.join(urls) if urls else 'Profile unavailable (user disabled or profile off).')
+ else: raise ValueError(action)
 elif cmd=='candidate':
  action,p,value=args; s=read(S); assert p in P or (action=='password' and p=='all')
  if action=='port': s['ports'][p]=int(value)
@@ -314,6 +447,7 @@ elif cmd=='candidate':
 elif cmd=='restore-candidate':
  s=read(pathlib.Path(args[0])/'state.json'); old=read(S)
  assert all(s[k]==old[k] for k in ('domain','email','panel','panel_port')), 'Restore only to same domain and panel settings'
+ assert 'accounting' not in old or 'accounting' in s, 'Cannot restore pre-multi-user backup with accounting enabled'
  c=config(s); put(D/'candidate.state',s); put(D/'candidate.json',c)
 elif cmd=='rules':
  s=read(pathlib.Path(args[0])); validate(s)
@@ -323,13 +457,7 @@ elif cmd=='refresh':
  assert len(args)==4 and args[1] in ('auto','on','off') and args[2] in ('0','1')
  ipv6_mode,ipv6_result,ipv6_reason=args[1:]; remote_ipv6=ipv6_result=='1'
  policy={'mode':ipv6_mode,'remote_ipv6':remote_ipv6,'reason':ipv6_reason,'generated_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}
- for i in c['inbounds']:
-  p=i['type']; port=i['listen_port']; password=i['users'][0]['password']; name=names[p]+'-'+h
-  o={'type':p,'tag':p+'-out','server':h,'server_port':port,'password':password,'tls':{'enabled':True,'server_name':h,'insecure':False}}
-  q={'sni':h,'insecure':'0'} if p!='trojan' else {'sni':h,'security':'tls','allowInsecure':'0'}
-  path='/' if p!='trojan' else ''
-  uri=f'{p}://{quote(password,safe="")}@{h}:{port}{path}?{urlencode(q)}#{quote(name)}'
-  entries.append((name,o,uri))
+ check_accounts(s); entries=user_entries(s,c,'user')
  out={'outbounds':[e[1] for e in entries]}; links='\n'.join(e[2] for e in entries)+'\n'
  profiles={stem+'.json':full_client(s,entries,mode,remote_ipv6) for stem,mode in PROFILE_MODES}
  put(D/'outbounds.json',out); put(D/'links.txt',links)
@@ -338,6 +466,7 @@ elif cmd=='refresh':
  if not s['panel']:
   put(D/'client-ipv6.status.json',policy); sys.exit(0)
  gid=grp.getgrnam(args[0]).gr_gid; e=html.escape; cards=[]
+ publish_profiles(s,c,remote_ipv6,gid)
  for n,(name,o,uri) in enumerate(entries):
   svg=subprocess.run(['qrencode','-t','SVG','-o','-','-l','M','-m','4'],input=uri.encode(),stdout=subprocess.PIPE,check=True).stdout
   assert b'<svg' in svg
@@ -352,7 +481,7 @@ elif cmd=='refresh':
 <tr><th scope="row">纯 Mixed<small>ZeroOmega / 开发工具</small></th><td>—</td><td>支持</td><td>支持</td><td><a href="/client-mixed.json" download>下载 JSON</a></td></tr>
 </tbody></table></div><p><a href="/outbounds.json" download>下载 outbounds.json</a>（仅节点片段，供合并到已有配置，不是完整可运行配置）。</p>
 <div class="notes"><h3>国内 IPv4 / 国外自适应 DNS</h3><p><strong>当前国外策略：'''+('IPv4 + IPv6（双栈）' if remote_ipv6 else '仅 IPv4')+'''</strong>；模式：'''+e(ipv6_mode)+'''；依据：'''+e(ipv6_reason)+'''。配置生成时间（UTC）：'''+e(policy['generated_at'])+'''。</p><p>Rule 模式下国内域名仅解析 IPv4，国外域名通过代理解析；Global 模式下国内外业务域名均通过代理解析；Direct 模式下业务域名使用国内 DoH，仅解析 IPv4。VPS 自身域名始终使用直连加密 DNS 并仅解析 IPv4。VPS 的 IPv6 HTTPS 检测成功时，代理流量允许 IPv6；否则全部 AAAA 查询返回空结果，并拒绝公网 IPv6 目标。国内 IPv6 直连仍受限制。TUN 保持双栈接管，私有 IP 保持直连。</p><p>检测仅代表生成时的连通性，不能保证所有 IPv6 目标均可达。手动 on/off 可覆盖检测。网络变化后执行 <code>sing-box-manager client refresh</code>，重新下载并导入。应用缓存、内置 DoH、HTTPS/SVCB 地址提示及未被接管的流量不一定受 DNS 规则控制。</p></div>
-<div class="notes"><h3>SFM 路由模式（Mode）与代理协议（Proxy）</h3><p>在支持模式选择器的客户端 Dashboard 中切换 Rule / Global / Direct（新配置默认 Rule）。Mode 决定流量如何转发；Proxy 独立选择 Auto / Trojan / Hysteria2 / AnyTLS（取决于已启用节点）。无需开放 Clash API HTTP 端口。</p><div class="table-scroll" tabindex="0" role="region" aria-label="路由模式对比"><table><thead><tr><th scope="col">模式</th><th scope="col">TUN / 7891</th><th scope="col">7892</th><th scope="col">业务 DNS</th></tr></thead><tbody><tr><th scope="row">Rule（默认）</th><td>国内直连，国外代理</td><td>公网代理</td><td>国内 DoH / 代理 DoH 分流</td></tr><tr><th scope="row">Global</th><td>公网代理</td><td>公网代理</td><td>代理 DoH</td></tr><tr><th scope="row">Direct</th><td>公网直连</td><td>公网直连</td><td>国内 DoH，仅 IPv4</td></tr></tbody></table></div><p>所有模式保留广告过滤、私有 IP 直连、DNS 接管和 IPv6 保护。切换模式不会关闭 TUN；Direct 仍由 sing-box 处理，规则下载、测速等内部请求仍可能经过 VPS。已有连接和 DNS 缓存可能需要重新建立或刷新。</p></div><div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；默认 Rule 模式下国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。Rule 模式国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析；Global / Direct 模式按上表执行。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：Rule 模式自动分流（国内直连、国外代理）。<br><code>7892</code>：Rule 模式公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理、已识别的私有 IP 及 VPS 不支持 IPv6 时的公网 IPv6 拒绝规则例外。Rule 模式 DNS 仍使用共同分流规则。Global 或 Direct 模式优先于端口规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
+<div class="notes"><h3>SFM 路由模式（Mode）与代理协议（Proxy）</h3><p>在支持模式选择器的客户端 Dashboard 中切换 Rule / Global / Direct（新配置默认 Rule）。Mode 决定流量如何转发；Proxy 独立选择 Auto / Trojan / Hysteria2 / AnyTLS（取决于已启用节点）。无需开放 Clash API HTTP 端口。</p><div class="table-scroll" tabindex="0" role="region" aria-label="路由模式对比"><table><thead><tr><th scope="col">模式</th><th scope="col">TUN / 7891</th><th scope="col">7892</th><th scope="col">业务 DNS</th></tr></thead><tbody><tr><th scope="row">Rule（默认）</th><td>国内直连，国外代理</td><td>公网代理</td><td>国内 DoH / 代理 DoH 分流</td></tr><tr><th scope="row">Global</th><td>公网代理</td><td>公网代理</td><td>代理 DoH</td></tr><tr><th scope="row">Direct</th><td>公网直连</td><td>公网直连</td><td>国内 DoH，仅 IPv4</td></tr></tbody></table></div><p>所有模式保留广告过滤、私有 IP 直连、DNS 接管和 IPv6 保护。切换模式不会关闭 TUN；Direct 仍由 sing-box 处理，规则下载、测速等内部请求仍可能经过 VPS。已有连接和 DNS 缓存可能需要重新建立或刷新。</p></div><div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；默认 Rule 模式下国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。Rule 模式国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析；Global / Direct 模式按上表执行。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：Rule 模式自动分流（国内直连、国外代理）。<br><code>7892</code>：Rule 模式公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理、已识别的私有 IP 及 VPS 不支持 IPv6 时的公网 IPv6 拒绝规则例外。Rule 模式 DNS 仍使用共同分流规则。Global 或 Direct 模式优先于端口规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+account_section(s)+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
  css='''*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182438;font:15px/1.6 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:24px}article{background:white;border:1px solid #dce2e9;border-radius:12px;padding:18px;min-width:0}h2{font-size:20px;overflow-wrap:anywhere}.qr{display:block;width:208px;max-width:100%;margin:auto}input,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;overflow-wrap:anywhere}button{padding:7px 10px;margin:5px 5px 8px 0;background:#245579;color:white;border:0;border-radius:5px;cursor:pointer}a{color:#245579}.downloads{background:#fff;border:1px solid #dce2e9;border-radius:12px;padding:18px}.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:left;padding:10px;border-bottom:1px solid #dce2e9;vertical-align:top}thead{background:#eef3f8}th small{display:block;color:#65758a;font-weight:400}.notes h3{margin-bottom:4px}code{background:#eef3f8;padding:2px 4px;border-radius:4px}footer{margin-top:24px;color:#65758a}'''
  js='''document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.copy||b.dataset.toggle;if(!id)return;const el=document.getElementById(id);if(b.dataset.toggle){el.type=el.type==='password'?'text':'password';return}try{await navigator.clipboard.writeText(el.value);document.getElementById('status').textContent='已复制'}catch{document.getElementById('status').textContent='请手动复制'}});'''
  for name,data in [('index.html',page),('style.css',css),('app.js',js),('outbounds.json',out),*profiles.items()]: put(W/name,data,0o640,gid)
@@ -400,6 +529,7 @@ refresh(){
  runhelper refresh "$NGROUP" "$mode" "$result" "$reason" || return 1
  if [[ $(state panel) == True ]] && command -v restorecon >/dev/null; then
   restorecon -RF "$WEB" || return 1
+  if [[ -d $PROFILE_WEB ]]; then restorecon -RF "$PROFILE_WEB" || return 1; fi
   if [[ -e /var/www/sing-box-manager-subscription ]]; then restorecon -F /var/www/sing-box-manager-subscription || return 1; fi
  fi
 }
@@ -460,6 +590,15 @@ http {
         add_header Referrer-Policy no-referrer always;
         add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" always;
         location / { try_files \$uri \$uri/ =404; }
+        # Exact allowlist; no directory browsing or fallback to administrator files.
+        location /profile/ { auth_basic off; return 404; }
+        location ~ "^/profile/[0-9a-f]{64}/(client[.]json|client-tun[.]json|client-mixed[.]json|shadowrocket[.]txt)$" {
+            auth_basic off;
+            root $PROFILE_WEB;
+            error_log /dev/null crit;
+            limit_except GET { deny all; }
+            try_files \$uri =404;
+        }
         $sub
     }
 }
@@ -781,6 +920,247 @@ subscription(){
  cp -p "$tmp/nginx.conf" "$N/nginx.conf"; refresh; if systemctl is-active --quiet "$PANEL"; then systemctl reload "$PANEL"; fi
  rm -rf "$tmp"; fail 'Subscription change rolled back.'
 }
+accounting_enabled(){ python3 -c 'import json,sys; sys.exit(0 if "accounting" in json.load(open(sys.argv[1])) else 1)' "$S"; }
+install_collector(){
+ if ! /usr/bin/python3 -c 'import grpc' 2>/dev/null; then
+  if [[ $FAMILY == apt ]]; then apt-get update; apt-get install -y --no-install-recommends python3-grpcio
+  else dnf install -y python3-grpcio; fi
+ fi
+ /usr/bin/python3 -c 'import grpc' || fail 'Python grpcio unavailable; no proxy changes applied.'
+ install -d -m 0755 "$BIN"
+ cat > "$BIN/traffic.py.new" <<'PYTRAFFIC'
+#!/usr/bin/env python3
+"""Best-effort accounting for sing-box native daemon API v4 (1.14.9).
+Only connection ID, authenticated user, protocol and byte counts are persisted.
+Source: https://github.com/SagerNet/sing-box/blob/v1.14.9/daemon/started_service.proto
+"""
+import datetime as dt
+import json
+import os
+import pathlib
+import sqlite3
+import sys
+import time
+
+D = pathlib.Path(os.environ.get('SBM_DATA_DIR', '/etc/sing-box-manager'))
+DB = D / 'traffic.sqlite3'
+
+def varint(n):
+    out = bytearray()
+    while n > 127:
+        out.append((n & 127) | 128); n >>= 7
+    out.append(n)
+    return bytes(out)
+
+def fields(buf):
+    """Decode the needed protobuf wire types, skip unknown scalar fields."""
+    pos = 0
+    def vi():
+        nonlocal pos
+        val = 0
+        for shift in range(0, 70, 7):
+            if pos >= len(buf): raise ValueError('truncated varint')
+            b = buf[pos]; pos += 1; val |= (b & 127) << shift
+            if not b & 128: return val
+        raise ValueError('invalid varint')
+    while pos < len(buf):
+        key = vi(); num, wire = key >> 3, key & 7
+        if not num: raise ValueError('invalid field')
+        if wire == 0: val = vi()
+        elif wire in (1, 2, 5):
+            n = vi() if wire == 2 else (8 if wire == 1 else 4)
+            if pos + n > len(buf): raise ValueError('truncated field')
+            val = buf[pos:pos+n]; pos += n
+        else: raise ValueError('unsupported wire type')
+        yield num, val
+
+def textval(x): return x.decode('utf-8') if isinstance(x, bytes) else ''
+def day(): return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+def connect_db():
+    os.umask(0o077)
+    db = sqlite3.connect(DB, timeout=15)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA synchronous=FULL')
+    db.executescript('''CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,user TEXT,protocol TEXT,up INTEGER,down INTEGER,closed INTEGER,touched INTEGER);
+    CREATE TABLE IF NOT EXISTS daily(day TEXT,user TEXT,protocol TEXT,up INTEGER,down INTEGER,PRIMARY KEY(day,user,protocol));
+    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);''')
+    return db
+
+def meta(db,k,v): db.execute('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,str(v)))
+
+def ingest(db,stream,raw):
+    """NEW/CLOSED carry cumulative counters, UPDATE carries deltas relative to this stream."""
+    now=int(time.time()); today=day()
+    items=list(fields(raw))
+    if any(n==2 and v for n,v in items): stream.clear()
+    with db:
+        for n,b in items:
+            if n!=1: continue
+            event=dict(fields(b)); typ=event.get(1,0); cid=textval(event.get(2,b''))
+            if not cid or len(cid)>128: continue
+            if typ not in (0,1,2): continue
+            if 3 in event:
+                c=dict(fields(event[3])); user=textval(c.get(10,b'')) or '(unattributed)'; proto=textval(c.get(3,b'')) or '(unknown)'
+                if proto not in ('trojan','hysteria2','anytls'): continue
+                up,down=c.get(16,0),c.get(17,0)
+                closed=bool(c.get(13,0) or typ==2)
+                if not closed: stream[cid]=(user,proto,up,down)
+            elif typ==1 and cid in stream:
+                user,proto,up,down=stream[cid]
+                up+=event.get(4,0); down+=event.get(5,0); closed=False
+                stream[cid]=(user,proto,up,down)
+            else:
+                if typ==2:
+                    stream.pop(cid,None)
+                    # A close without totals may lose the final bytes. Track uncertainty.
+                    db.execute("INSERT INTO meta VALUES('incomplete_close','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+                    db.execute('UPDATE seen SET closed=1,touched=? WHERE id=?',(now,cid))
+                continue
+            if not (isinstance(up,int) and isinstance(down,int) and 0<=up<2**63 and 0<=down<2**63): continue
+            old=db.execute('SELECT user,protocol,up,down,closed FROM seen WHERE id=?',(cid,)).fetchone()
+            if old and (old[0],old[1])!=(user,proto):
+                meta(db,'warning','Connection identity mismatch; ignored'); continue
+            du=max(0,up-(old[2] if old else 0)); dd=max(0,down-(old[3] if old else 0))
+            db.execute('INSERT INTO seen VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET up=max(up,excluded.up),down=max(down,excluded.down),closed=max(closed,excluded.closed),touched=excluded.touched',(cid,user,proto,up,down,int(closed),now))
+            if du or dd:
+                db.execute('INSERT INTO daily VALUES(?,?,?,?,?) ON CONFLICT(day,user,protocol) DO UPDATE SET up=up+excluded.up,down=down+excluded.down',(today,user,proto,du,dd))
+            if closed: stream.pop(cid,None)
+        meta(db,'last_event_utc',dt.datetime.now(dt.timezone.utc).isoformat())
+
+def collect():
+    import grpc
+    db=connect_db()
+    while True:
+        channel=None
+        try:
+            s=json.loads((D/'state.json').read_text()); api=s['accounting']
+            channel=grpc.insecure_channel('127.0.0.1:'+str(api['port']),options=[('grpc.enable_retries',0),('grpc.max_receive_message_length',32*1024*1024),('grpc.keepalive_time_ms',60000)])
+            auth=(('authorization','Bearer '+api['secret']),)
+            version=dict(fields(channel.unary_unary('/daemon.StartedService/GetVersion')(b'',metadata=auth,timeout=8)))
+            if version.get(2)!=4: raise RuntimeError('Unsupported native API schema (expected v4)')
+            with db:
+                meta(db,'status','connected'); meta(db,'last_connect_utc',dt.datetime.now(dt.timezone.utc).isoformat())
+                # Closed-history replay is bounded upstream; retain dedup records for 30 days.
+                db.execute('DELETE FROM seen WHERE closed=1 AND touched<?',(int(time.time())-30*86400,))
+            print('Connected to native API v4',flush=True)
+            call=channel.unary_stream('/daemon.StartedService/SubscribeConnections')
+            stream={}
+            # Interval is Go time.Duration, in nanoseconds; stream also emits close events promptly.
+            for raw in call(b'\x08'+varint(2_000_000_000),metadata=auth): ingest(db,stream,raw)
+            raise RuntimeError('stream ended')
+        except Exception as ex:
+            with db:
+                meta(db,'status','disconnected'); meta(db,'last_disconnect_utc',dt.datetime.now(dt.timezone.utc).isoformat())
+                db.execute("INSERT INTO meta VALUES('disconnects','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+            # Do not log request metadata, secrets, destination, source, or exception text.
+            print('Collector disconnected: '+type(ex).__name__+'; retrying in 5s',flush=True)
+        finally:
+            if channel is not None: channel.close()
+        time.sleep(5)
+
+def report(user=None):
+    db=connect_db(); now=day(); month=now[:7]+'%'
+    where=' WHERE user=?' if user else ''; args=(user,) if user else ()
+    rows=db.execute('SELECT user,protocol, sum(CASE WHEN day=? THEN up ELSE 0 END),sum(CASE WHEN day=? THEN down ELSE 0 END),sum(CASE WHEN day LIKE ? THEN up ELSE 0 END),sum(CASE WHEN day LIKE ? THEN down ELSE 0 END),sum(up),sum(down) FROM daily'+where+' GROUP BY user,protocol ORDER BY user,protocol',(now,now,month,month,*args)).fetchall()
+    info=dict(db.execute('SELECT key,value FROM meta'))
+    print('Best effort proxy payload bytes; UTC days. Gaps/restarts may undercount.')
+    print('Collector:',json.dumps(info,ensure_ascii=False))
+    print(f'{"User":20} {"Protocol":12} {"Today up/down":>25} {"Month up/down":>25} {"Lifetime up/down":>25}')
+    for u,p,*v in rows:
+        print(f'{u:20} {p:12} {str(v[0])+"/"+str(v[1]):>25} {str(v[2])+"/"+str(v[3]):>25} {str(v[4])+"/"+str(v[5]):>25}')
+    totals={}
+    for u,p,*v in rows:
+        a=totals.setdefault(u,[0]*6)
+        for i,x in enumerate(v): a[i]+=x
+    if totals:
+        print('Per-user totals (all protocols):')
+        for u,v in totals.items(): print(f'{u:20} {str(v[0])+"/"+str(v[1]):>25} {str(v[2])+"/"+str(v[3]):>25} {str(v[4])+"/"+str(v[5]):>25}')
+    else: print('No measured traffic yet.')
+
+if __name__=='__main__':
+    if sys.argv[1:] == ['collect']: collect()
+    elif sys.argv[1:2] == ['report']: report(sys.argv[2] if len(sys.argv)>2 else None)
+    else: raise SystemExit('collect | report [user]')
+PYTRAFFIC
+ /usr/bin/python3 -m py_compile "$BIN/traffic.py.new" || fail 'Collector syntax check failed.'
+ chmod 0700 "$BIN/traffic.py.new"; mv -f "$BIN/traffic.py.new" "$BIN/traffic.py"
+ cat > "/etc/systemd/system/$TRAFFIC" <<EOF
+[Unit]
+Description=sing-box Manager native API traffic collector
+After=$UNIT
+Wants=$UNIT
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 $BIN/traffic.py collect
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=$D
+[Install]
+WantedBy=multi-user.target
+EOF
+ systemctl daemon-reload
+}
+user_cmd(){
+ managed; local action=${1:-list} name=${2:-}
+ case $action in
+  init)
+   [[ $# == 1 ]] || fail 'Usage: user init'
+   [[ $(state panel) == True ]] || fail 'Remote profiles require the managed HTTPS panel.'
+   if ! accounting_enabled; then free_port t 10085; fi
+   install_collector
+   if ! accounting_enabled; then
+    panel_close
+    runhelper account-candidate init; apply_candidate
+   fi
+   systemctl enable --now "$TRAFFIC"
+   systemctl restart "$TRAFFIC"
+   if ! BOX_API_URL=http://127.0.0.1:10085 BOX_API_SECRET="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accounting"]["secret"])' "$S")" timeout 10 "$BIN/current/sing-box" api version; then
+    warn 'Native API health check failed. Proxy configuration was applied; inspect traffic logs before relying on statistics.'
+    return 1
+   fi
+   log 'Collector enabled. Check traffic status/logs; native API v4 required.';;
+  list) runhelper account-info list;;
+  add|enable|disable|password)
+   [[ $# == 2 && -n $name ]] || fail 'Specify a named user.'
+   accounting_enabled || fail 'Run user init first.'
+   runhelper account-candidate "$action" "$name"; apply_candidate
+   if [[ $action == add || $action == enable ]]; then runhelper account-info info "$name"; fi;;
+  *) fail 'user init|list|add NAME|disable NAME|enable NAME|password NAME';;
+ esac
+}
+profile_cmd(){
+ managed; local action=${1:-status} name=${2:-user} path
+ case $action in
+  open) [[ $# -le 2 ]] || fail 'profile open [minutes]'; accounting_enabled || fail 'Run user init first.'; panel_cmd open "${2:-15}";;
+  close) panel_cmd close;;
+  status) panel_info; if accounting_enabled; then runhelper account-info list; fi;;
+  info) runhelper account-info info "$name";;
+  on|off|rotate|revoke)
+   [[ $# -le 2 ]] || fail 'profile on|off|rotate|revoke [NAME]'
+   accounting_enabled || fail 'Run user init first.'
+   runhelper account-candidate "$action" "$name"
+   # Profile-only changes do not require restarting proxy. Refuse state/config mismatch.
+   cmp -s "$C" "$D/candidate.json" || fail 'Server config differs from manager state; resolve before updating profiles.'
+   path=$(backup); mv -f "$D/candidate.state" "$S"; rm -f "$D/candidate.json"
+   if ! refresh; then cp -p "$path/state.json" "$S"; refresh || { warn 'Profile refresh rollback failed; closing panel for safety.'; panel_close; }; fail 'Profile change rolled back.'; fi
+   runhelper account-info info "$name";;
+  *) fail 'profile on|off|rotate|revoke|info [NAME] | open [minutes] | close | status';;
+ esac
+}
+traffic_cmd(){
+ managed; accounting_enabled || fail 'Run user init first.'
+ case ${1:-} in
+  status) systemctl --no-pager status "$TRAFFIC" || true; /usr/bin/python3 "$BIN/traffic.py" report;;
+  logs) journalctl -u "$TRAFFIC" -f;;
+  *) [[ $# -le 1 ]] || fail 'traffic [NAME]|status|logs'; /usr/bin/python3 "$BIN/traffic.py" report "$@";;
+ esac
+}
 cert_cmd(){
  managed; local h; h=$(state domain)
  case ${1:-info} in
@@ -814,10 +1194,15 @@ uninstall(){
  local confirm; read -rp 'Remove managed services, config, panel and versions? Type REMOVE: ' confirm
  [[ $confirm == REMOVE ]] || fail 'Cancelled.'
  if [[ -s $S && -s $C && -L $BIN/current ]]; then backup >&2; fi
- for u in "$TIMER" sing-box-manager-renew.service "$PANEL" "$UNIT"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
+ for u in "$TRAFFIC" "$TIMER" sing-box-manager-renew.service "$PANEL" "$UNIT"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
  rm -f "$PANEL_DROPIN"; rmdir "$(dirname "$PANEL_DROPIN")" 2>/dev/null || true
  rm -f "/etc/systemd/system/$TIMER" /etc/systemd/system/sing-box-manager-renew.service "/etc/systemd/system/$PANEL" "/etc/systemd/system/$UNIT" "$HOOK" "$SYS" "$SELF" /var/www/sing-box-manager-subscription
- rm -rf "$D" "$BIN" "$N" "$WEB"
+ if [[ -s $D/traffic.sqlite3 ]]; then
+  local traffic_backup; traffic_backup=$(mktemp -d "$BACK/traffic-XXXXXX")
+  /usr/bin/python3 -c 'import sqlite3,sys; a=sqlite3.connect(sys.argv[1]); b=sqlite3.connect(sys.argv[2]); a.backup(b); b.close(); a.close()' "$D/traffic.sqlite3" "$traffic_backup/traffic.sqlite3" || fail 'Traffic database backup failed; files retained.'
+ fi
+ rm -f "/etc/systemd/system/$TRAFFIC"
+ rm -rf "$D" "$BIN" "$N" "$WEB" "$PROFILE_WEB"
  systemctl daemon-reload
  log 'Removed manager. Backups, certificates, dependencies, added firewall/SELinux rules and current live sysctl values intentionally retained.'
 }
@@ -880,6 +1265,9 @@ manager_self_change() (
  esac
  manager_file_check "$stage" || fail 'Candidate failed manager header, size or Bash syntax validation; installed manager unchanged.'
  newver=$(manager_file_version "$stage")
+ if [[ $action == self-rollback && -s $S ]] && accounting_enabled; then
+  [[ $(printf '%s\n' 2.0.14 "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Cannot roll back to a manager that does not support multi-user state.'
+ fi
  if [[ $action == self-update ]]; then
   log "Local version: $oldver"
   log "Remote version: $newver"
@@ -920,7 +1308,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.13 ===
+=== sing-box Manager v2.0.14 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -935,6 +1323,8 @@ menu(){
 23 Update manager          24 Rollback manager
 25 Check manager update    26 Open temporary panel
 27 Close panel              28 Client IPv6 policy
+29 Users / accounting       30 Remote profiles
+31 Traffic report
  0 Exit
 EOF
  local n p v; read -rp 'Select: ' n
@@ -949,7 +1339,7 @@ EOF
  17) read -rp 'info/renew/test: ' v; cert_cmd "$v";;
  18) read -rp 'bbr/cubic (blank=show): ' v; dispatch congestion "$v";;
  19) backup;; 20) read -rp 'Backup directory: ' v; dispatch restore "$v";;
- 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 28) read -rp 'IPv6 policy (status/test/auto/on/off; blank=status): ' v; dispatch client ipv6 "${v:-status}";; 0) return;; *) fail 'Invalid option.';;
+ 21) doctor;; 22) uninstall;; 23) dispatch self-update;; 24) dispatch self-rollback;; 25) dispatch self-update --check;; 26) read -rp 'Minutes (blank=15): ' v; panel_cmd open "${v:-15}";; 27) panel_cmd close;; 28) read -rp 'IPv6 policy (status/test/auto/on/off; blank=status): ' v; dispatch client ipv6 "${v:-status}";; 29) read -rp 'init/list/add/disable/enable/password: ' v; case $v in init|list) user_cmd "$v";; *) read -rp 'User name: ' p; user_cmd "$v" "$p";; esac;; 30) read -rp 'on/off/rotate/revoke/info/open/close/status: ' v; case $v in open) read -rp 'Minutes (blank=15): ' p; profile_cmd open "${p:-15}";; close|status) profile_cmd "$v";; *) read -rp 'User (blank=user): ' p; profile_cmd "$v" "${p:-user}";; esac;; 31) traffic_cmd;; 0) return;; *) fail 'Invalid option.';;
  esac
 }
 dispatch(){
@@ -972,7 +1362,7 @@ dispatch(){
   rollback) managed; local v=${1:-}; if [[ -z $v && -f $D/previous-version ]]; then v=$(cat "$D/previous-version"); fi; version_change "${v#v}";;
   versions) managed; ls -1 "$BIN/versions"; echo "Current: $(readlink "$BIN/current")";;
   password|port|protocol) change "$cmd" "$@";;
-  panel) panel_cmd "$@";; subscription) subscription "$@";; cert) cert_cmd "$@";;
+  panel) panel_cmd "$@";; subscription) subscription "$@";; user|users) user_cmd "$@";; profile) profile_cmd "$@";; traffic) traffic_cmd "$@";; cert) cert_cmd "$@";;
   congestion) managed; congestion "$@";; backup) backup;;
   restore) managed; [[ -n ${1:-} && -s $1/state.json ]] || fail 'Specify backup directory.'; runhelper restore-candidate "$1"; apply_candidate;;
   uninstall) uninstall;; _renew-hook) renew_hook;; help) usage;; *) usage; fail 'Unknown command.';;
