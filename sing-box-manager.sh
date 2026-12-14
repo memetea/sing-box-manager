@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.9 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.10 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.9
+MANAGER_VERSION=2.0.10
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -25,10 +25,14 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.9
+sing-box-manager v2.0.10
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
-  client [info|full|tun|mixed|outbounds|refresh]  (profiles target client core 1.14+)
+  client [info|outbounds|refresh]
+  client <full|tun|mixed> [ipv4|ipv4-first|dual]  (core 1.14+)
+    ipv4 (default): domestic IPv4 only; foreign DNS unchanged.
+    ipv4-first: prefer IPv4 when the domestic outbound resolves a domain.
+    dual: allow both IPv4 and IPv6; proxy bootstrap always IPv4.
   update [version] | rollback [version] | versions
   self-update [--check|--force]     (manager script only, no service restart)
     --check: fetch and validate upstream, report version, do not install.
@@ -206,13 +210,31 @@ def config(s):
   if p=='hysteria2': i['ignore_client_bandwidth']=True
   ins.append(i)
  return {'log':{'level':'warn','timestamp':True},'inbounds':ins,'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}}
-def full_client(s,entries,mode):
+PROFILE_MODES=(('client','combined'),('client-tun','tun'),('client-mixed','mixed'))
+IP_POLICIES=('ipv4','ipv4-first','dual')
+def profile_name(stem,policy):
+ return stem+('' if policy=='ipv4' else '-'+policy)+'.json'
+def full_client(s,entries,mode,policy='ipv4'):
  # Client target: sing-box 1.14+; omit stack to use the core default (new sing-tun in 1.15+).
  # Keep proxy bootstrap independent from the proxy itself. No plaintext DNS fallback.
  nodes=[dict(o,tag=names[o['type']],domain_resolver={'server':'domestic-doh','strategy':'ipv4_only'}) for name,o,uri in entries]
  tags=[x['tag'] for x in nodes]
  assert tags and len(set(tags))==len(tags)
- assert mode in ('combined','tun','mixed')
+ assert mode in ('combined','tun','mixed') and policy in IP_POLICIES
+ # Domain-based local policy, not a blanket IPv6 ban. Keep the TUN dual-stack.
+ # Use explicit AAAA NODATA rules instead of deprecated DNS rule action strategy.
+ domestic_matches=[{'domain_suffix':['.cn']},{'rule_set':'cn-domain'}]
+ domestic_aaaa=[dict(match,query_type=['AAAA'],action='predefined',rcode='NOERROR')
+                for match in [{'domain':[s['domain']]},*domestic_matches]] if policy=='ipv4' else []
+ domestic_resolver={'server':'domestic-doh'}
+ if policy=='ipv4': domestic_resolver['strategy']='ipv4_only'
+ if policy=='ipv4-first': domestic_resolver['strategy']='prefer_ipv4'
+ # A cached or literal domestic IPv6 destination cannot be converted to IPv4.
+ # Fail it locally rather than attempting an unavailable direct IPv6 route.
+ # Private destinations and explicitly forced proxy traffic remain exceptions.
+ domestic_v6_guard=[dict(match,ip_version=6,action='reject',no_drop=True)
+                    for match in domestic_matches] if policy=='ipv4' else []
+ cn_ip_v6_guard=[{'rule_set':'cn-ip','ip_version':6,'action':'reject','no_drop':True}] if policy=='ipv4' else []
  inbounds=[]
  if mode in ('combined','tun'):
   inbounds.append({'type':'tun','tag':'tun-in','address':['172.19.0.1/30','fdfe:dcba:9876::1/126'],'mtu':1400,'auto_route':True,'strict_route':True,'dns_mode':'hijack'})
@@ -234,6 +256,7 @@ def full_client(s,entries,mode):
     {'type':'https','tag':'domestic-doh','server':'223.5.5.5','server_port':443,'path':'/dns-query','tls':{'enabled':True,'server_name':'dns.alidns.com'}},
     {'type':'https','tag':'remote-doh','server':'1.1.1.1','server_port':443,'path':'/dns-query','tls':{'enabled':True,'server_name':'cloudflare-dns.com'},'detour':'Proxy'}],
    'rules':[{'rule_set':'ads','action':'reject'},
+    *domestic_aaaa,
     dns_match('domestic-doh',domain=[s['domain']]),
     dns_match('domestic-doh',domain_suffix=['.cn']),
     dns_match('domestic-doh',rule_set='cn-domain')],
@@ -242,21 +265,23 @@ def full_client(s,entries,mode):
   'outbounds':[
    {'type':'selector','tag':'Proxy','outbounds':['Auto',*tags],'default':'Auto','interrupt_exist_connections':True},
    {'type':'urltest','tag':'Auto','outbounds':tags,'url':'https://www.gstatic.com/generate_204','interval':'3m','tolerance':100,'interrupt_exist_connections':False},
-   *nodes,{'type':'direct','tag':'direct-cn','domain_resolver':{'server':'domestic-doh'}},
+   *nodes,{'type':'direct','tag':'direct-cn','domain_resolver':domestic_resolver},
    {'type':'direct','tag':'direct','domain_resolver':{'server':'remote-doh'}}],
   'route':{'auto_detect_interface':True,'default_domain_resolver':'remote-doh','default_http_client':'rule-download',
    'rules':[{'action':'sniff'}, {'port':53,'action':'hijack-dns'}, {'protocol':'dns','action':'hijack-dns'},
     {'rule_set':'ads','action':'reject'},
     route_match('direct',ip_is_private=True),
     *force_rules,
+    *domestic_v6_guard,
     route_match('direct-cn',domain_suffix=['.cn']),
     route_match('direct-cn',rule_set='cn-domain'),
     route_match('Proxy',rule_set='foreign-domain'),
     {'action':'resolve','server':'remote-doh'},
+    *cn_ip_v6_guard,
     route_match('direct',rule_set='cn-ip')],
    'rule_set':[rs('ads','sing-geosite','geosite-category-ads-all'),rs('cn-domain','sing-geosite','geosite-cn'),rs('foreign-domain','sing-geosite','geosite-geolocation-!cn'),rs('cn-ip','sing-geoip','geoip-cn')],
    'final':'Proxy'},
-  'experimental':{'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']+('' if mode=='combined' else '-'+mode)}}
+  'experimental':{'cache_file':{'enabled':True,'cache_id':'sbm-split-'+s['domain']+'-'+mode+'-'+policy}}
  }
 
 if cmd=='init':
@@ -291,8 +316,8 @@ elif cmd=='refresh':
   uri=f'{p}://{quote(password,safe="")}@{h}:{port}{path}?{urlencode(q)}#{quote(name)}'
   entries.append((name,o,uri))
  out={'outbounds':[e[1] for e in entries]}; links='\n'.join(e[2] for e in entries)+'\n'
- profiles={filename:full_client(s,entries,mode) for filename,mode in (
-  ('client.json','combined'),('client-tun.json','tun'),('client-mixed.json','mixed'))}
+ profiles={profile_name(stem,policy):full_client(s,entries,mode,policy)
+           for stem,mode in PROFILE_MODES for policy in IP_POLICIES}
  put(D/'outbounds.json',out); put(D/'links.txt',links)
  for filename,profile in profiles.items(): put(D/filename,profile)
  if not s['panel']: sys.exit(0)
@@ -305,12 +330,12 @@ elif cmd=='refresh':
  token=(D/'subscription.token').read_text().strip() if (D/'subscription.token').exists() else ''
  sub=f'<p>订阅地址（相当于密码，请勿分享）</p><textarea id="sub" readonly>https://{e(h)}:{s["panel_port"]}/sub/{e(token)}</textarea><button data-copy="sub">复制订阅</button>' if token else ''
  page='''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box 配置</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head><body><main><h1>sing-box 客户端配置</h1><p>使用 Shadowrocket 扫码或手动导入。请勿分享二维码或链接。</p><div class="downloads"><h2>选择客户端配置</h2><p>目标内核 1.14+，兼顾 1.15+。按设备与使用习惯选择一种配置即可，不需要同时运行多份配置。</p>
-<div class="table-scroll" tabindex="0" role="region" aria-label="客户端配置对比"><table><thead><tr><th scope="col">配置文件</th><th scope="col">TUN 系统接管</th><th scope="col">7891 自动分流</th><th scope="col">7892 公网代理</th><th scope="col">适合场景</th></tr></thead><tbody>
-<tr><th scope="row"><a href="/client.json" download>client.json</a><small>综合模式</small></th><td>支持</td><td>支持</td><td>支持</td><td>桌面电脑；既需要系统接管，也使用 ZeroOmega 或本地代理</td></tr>
-<tr><th scope="row"><a href="/client-tun.json" download>client-tun.json</a><small>纯 TUN 模式</small></th><td>支持</td><td>—</td><td>—</td><td>SFM / SFI / SFA 等支持 TUN 的客户端；日常自动分流</td></tr>
-<tr><th scope="row"><a href="/client-mixed.json" download>client-mixed.json</a><small>纯 Mixed 模式</small></th><td>—</td><td>支持</td><td>支持</td><td>ZeroOmega、开发工具；不主动接管整个系统（需支持无 TUN 运行的客户端）</td></tr>
-<tr><th scope="row"><a href="/outbounds.json" download>outbounds.json</a><small>仅节点片段</small></th><td>—</td><td>—</td><td>—</td><td>合并到已有配置；不是完整可运行配置</td></tr>
-</tbody></table></div>
+<div class="table-scroll" tabindex="0" role="region" aria-label="客户端配置对比"><table><thead><tr><th scope="col">接入方式</th><th scope="col">TUN</th><th scope="col">7891</th><th scope="col">7892</th><th scope="col">国内仅 IPv4（推荐）</th><th scope="col">国内 IPv4 优先</th><th scope="col">双栈</th></tr></thead><tbody>
+<tr><th scope="row">综合模式<small>系统接管 + 本地代理</small></th><td>支持</td><td>支持</td><td>支持</td><td><a href="/client.json" download>下载 JSON</a></td><td><a href="/client-ipv4-first.json" download>下载 JSON</a></td><td><a href="/client-dual.json" download>下载 JSON</a></td></tr>
+<tr><th scope="row">纯 TUN<small>SFM / SFI / SFA</small></th><td>支持</td><td>—</td><td>—</td><td><a href="/client-tun.json" download>下载 JSON</a></td><td><a href="/client-tun-ipv4-first.json" download>下载 JSON</a></td><td><a href="/client-tun-dual.json" download>下载 JSON</a></td></tr>
+<tr><th scope="row">纯 Mixed<small>ZeroOmega / 开发工具</small></th><td>—</td><td>支持</td><td>支持</td><td><a href="/client-mixed.json" download>下载 JSON</a></td><td><a href="/client-mixed-ipv4-first.json" download>下载 JSON</a></td><td><a href="/client-mixed-dual.json" download>下载 JSON</a></td></tr>
+</tbody></table></div><p><a href="/outbounds.json" download>下载 outbounds.json</a>（仅节点片段，供合并到已有配置，不是完整可运行配置）。</p>
+<div class="notes"><h3>IP 策略说明</h3><p><strong>国内仅 IPv4（默认推荐）：</strong>对已识别的国内域名 AAAA 查询返回空结果；国内域名直连解析仅用 IPv4，并拒绝匹配国内直连规则的 IPv6 连接。适合 IPv6 不可用或出现 no route to host 的网络。IPv6-only 国内服务可能无法使用。</p><p><strong>国内 IPv4 优先：</strong>保留 A/AAAA 查询，国内直连出站自己解析域名时优先 IPv4；应用直接连接 IPv6 时仍可能失败。</p><p><strong>双栈：</strong>国内域名允许 IPv4 和 IPv6，不限制直连解析地址族，适合 IPv6 正常的网络。</p><p>所有版本都保留国外加密 DNS、原有代理分流和 VPS 自身域名的 IPv4 启动解析；带 TUN 的版本继续接管 IPv4 和 IPv6。私有 IP 直连及 7892 强制代理规则优先。IP 策略依赖规则库识别，不能将已缓存或写死的 IPv6 地址转换为 IPv4，也无法控制应用自带 DNS 的全部行为。切换配置后建议清理客户端 DNS 缓存。</p></div>
 <div class="notes"><h3>如何选择？</h3><p><strong>综合 / 纯 TUN：</strong>自动接管系统可覆盖的流量；国内域名和 IP 直连，国外及未匹配流量走代理。ZeroOmega 选择 Direct 时，流量仍可能被 TUN 接管。</p><p><strong>纯 Mixed：</strong>不设置系统代理、不创建 TUN。只有主动使用本地代理端口的应用才进入 sing-box；其他应用的流量、DNS 和广告不受此配置管理。</p><p><strong>三个完整配置的共同功能：</strong>自动测速 Auto、手动选择 Proxy、国内外分流、加密 DNS、广告过滤、规则缓存与定期更新。国内域名及 VPS 启动解析使用直连加密 DNS，其他域名通过所选代理解析。DNS 防泄漏和规则覆盖受平台与应用影响，不能保证全部流量。</p><h3>ZeroOmega / 本地代理设置</h3><p>代理类型选择 SOCKS5 或 HTTP，服务器填写 <code>127.0.0.1</code>。</p><p><code>7891</code>：自动分流（国内直连、国外代理）。<br><code>7892</code>：公网流量强制使用 Proxy 所选节点，跳过国内直连规则；广告、DNS 处理及已识别的私有 IP 例外。DNS 仍使用共同的分流规则。</p><p>两个端口仅监听本机，不开放给局域网，不自动设置系统代理。若端口被其他客户端占用，请先停止冲突程序或修改本地端口。SFM 等图形客户端能否单独运行 Mixed 取决于其版本和平台，纯 Mixed 主要面向支持该模式的桌面客户端或命令行内核。</p><p>首次启动需要下载规则。完整配置和二维码均包含代理密码，请勿分享。</p></div></div>'''+sub+'<section>'+''.join(cards)+'''</section><p id="status" role="status"></p><footer>本地生成 · HTTPS · 仅授权用户</footer></main></body></html>'''
  css='''*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#182438;font:15px/1.6 system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:24px}article{background:white;border:1px solid #dce2e9;border-radius:12px;padding:18px;min-width:0}h2{font-size:20px;overflow-wrap:anywhere}.qr{display:block;width:208px;max-width:100%;margin:auto}input,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;overflow-wrap:anywhere}button{padding:7px 10px;margin:5px 5px 8px 0;background:#245579;color:white;border:0;border-radius:5px;cursor:pointer}a{color:#245579}.downloads{background:#fff;border:1px solid #dce2e9;border-radius:12px;padding:18px}.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:left;padding:10px;border-bottom:1px solid #dce2e9;vertical-align:top}thead{background:#eef3f8}th small{display:block;color:#65758a;font-weight:400}.notes h3{margin-bottom:4px}code{background:#eef3f8;padding:2px 4px;border-radius:4px}footer{margin-top:24px;color:#65758a}'''
  js='''document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const id=b.dataset.copy||b.dataset.toggle;if(!id)return;const el=document.getElementById(id);if(b.dataset.toggle){el.type=el.type==='password'?'text':'password';return}try{await navigator.clipboard.writeText(el.value);document.getElementById('status').textContent='已复制'}catch{document.getElementById('status').textContent='请手动复制'}});'''
@@ -414,7 +439,12 @@ panel_open() (
  copy_panel_cert; refresh; nginx_conf
  firewall "$p/tcp"
  systemctl start "$PANEL"; wait_active "$PANEL" || fail 'Panel did not start.'
- for path in / /outbounds.json /client.json /client-tun.json /client-mixed.json; do
+ local stem suffix
+ local paths=(/ /outbounds.json)
+ for stem in client client-tun client-mixed; do
+  for suffix in '' -ipv4-first -dual; do paths+=("/$stem$suffix.json"); done
+ done
+ for path in "${paths[@]}"; do
   code=$(curl -q -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p$path")
   [[ $code == 401 ]] || fail "Panel authentication check failed ($path: $code)."
  done
@@ -824,7 +854,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.9 ===
+=== sing-box Manager v2.0.10 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
@@ -863,11 +893,11 @@ dispatch(){
   start|stop|restart) managed; systemctl "$cmd" "$UNIT";;
   logs) managed; journalctl -u "$UNIT" -f;;
   client) managed; case ${1:-info} in
-    info) cat "$D/links.txt"; printf '\nClient profiles (core 1.14+):\n  %s/client.json        TUN + Mixed 7891/7892\n  %s/client-tun.json    TUN only\n  %s/client-mixed.json  Mixed 7891/7892 only\n  %s/outbounds.json     Node fragment only\n' "$D" "$D" "$D" "$D"; [[ -s $D/client.json && -s $D/client-tun.json && -s $D/client-mixed.json ]] || echo 'Run sing-box-manager client refresh to generate all profiles.';;
-    full|tun|mixed) local profile=client.json; case $1 in tun) profile=client-tun.json;; mixed) profile=client-mixed.json;; esac; [[ -s $D/$profile ]] || fail 'Run client refresh first.'; cat "$D/$profile";;
+    info) cat "$D/links.txt"; printf '\nClient profiles (core 1.14+):\n'; local stem suffix missing=0; for stem in client client-tun client-mixed; do for suffix in '' -ipv4-first -dual; do printf '  %s/%s%s.json\n' "$D" "$stem" "$suffix"; [[ -s $D/$stem$suffix.json ]] || missing=1; done; done; printf '  %s/outbounds.json  Node fragment only\n\nDefault: domestic IPv4 only; -ipv4-first: domestic IPv4 preferred; -dual: dual stack.\n' "$D"; [[ $missing == 0 ]] || echo 'Run sing-box-manager client refresh to generate all profiles.';;
+    full|tun|mixed) [[ $# -le 2 ]] || fail 'Usage: client <full|tun|mixed> [ipv4|ipv4-first|dual]'; local profile=client suffix=''; case $1 in tun) profile=client-tun;; mixed) profile=client-mixed;; esac; case ${2:-ipv4} in ipv4) ;; ipv4-first) suffix=-ipv4-first;; dual) suffix=-dual;; *) fail 'IP policy: ipv4, ipv4-first, or dual';; esac; profile="$profile$suffix.json"; [[ -s $D/$profile ]] || fail 'Run client refresh first.'; cat "$D/$profile";;
     outbounds) cat "$D/outbounds.json";;
     refresh) refresh; log 'Client files refreshed (proxy not restarted).';;
-    *) fail 'client [info|full|tun|mixed|outbounds|refresh]';;
+    *) fail 'client [info|outbounds|refresh] | client <full|tun|mixed> [ipv4|ipv4-first|dual]';;
    esac;;
   self-update) [[ $# -le 1 ]] || fail 'Usage: self-update [--check|--force]'; manager_self_change "$cmd" "${1:-}";;
   self-rollback) [[ $# == 0 ]] || fail 'Usage: self-rollback'; manager_self_change "$cmd";;
