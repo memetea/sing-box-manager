@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.14 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.15 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.14
+MANAGER_VERSION=2.0.15
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -27,7 +27,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.14
+sing-box-manager v2.0.15
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
@@ -348,10 +348,11 @@ def publish_profiles(s,c,remote_ipv6,gid):
  stage=pathlib.Path(tempfile.mkdtemp(prefix='.sbm-profiles-',dir=W.parent)); old=None
  try:
   os.chown(stage,0,gid); stage.chmod(0o750)
-  base=stage/'profile'; base.mkdir(mode=0o750); os.chown(base,0,gid)
+  base=stage/'profile'; base.mkdir(mode=0o700); os.chown(base,0,gid); base.chmod(0o750)
   for name,u in accounts(s).items():
    if not (u['enabled'] and u.get('profile')): continue
-   path=base/u['token']; path.mkdir(mode=0o750); os.chown(path,0,gid)
+   # mkdir's mode is masked by the manager's umask 077; chmod explicitly.
+   path=base/u['token']; path.mkdir(mode=0o700); os.chown(path,0,gid); path.chmod(0o750)
    entries=user_entries(s,c,name)
    for stem,mode in PROFILE_MODES:
     obj=full_client(s,entries,mode,remote_ipv6)
@@ -432,6 +433,9 @@ elif cmd=='account-info':
   for n,u in ac.items(): print(n, 'enabled' if u['enabled'] else 'disabled', 'profile on' if u.get('profile') else 'profile off',sep='\t')
  elif action=='info':
   assert name in ac,'Unknown user'; urls=profile_urls(s,name,ac[name]); print('\n'.join(urls) if urls else 'Profile unavailable (user disabled or profile off).')
+ elif action=='probe-path':
+  u=next((u for u in ac.values() if u['enabled'] and u.get('profile')),None)
+  if u is not None: print('/profile/'+u['token']+'/client-tun.json')
  else: raise ValueError(action)
 elif cmd=='candidate':
  action,p,value=args; s=read(S); assert p in P or (action=='password' and p=='all')
@@ -655,6 +659,19 @@ panel_open() (
  done
  code=$(printf 'user = "admin:%s"\n' "$password" | curl -q --config - -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p/")
  [[ $code == 200 ]] || fail 'Authenticated page check failed.'
+ # Verify a published token without the admin password, and reject an unknown token.
+ # Do not print secret paths in logs. Existing EXIT trap closes the panel on failure.
+ if accounting_enabled; then
+  path=$(runhelper account-info probe-path) || fail 'Cannot determine profile health-check path.'
+  if [[ -n $path ]]; then
+   code=$(curl -q -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p$path")
+   [[ $code == 200 ]] || fail "Remote profile health check failed (HTTP $code). Check subscription directory permissions and SELinux."
+   local invalid_token; invalid_token=$(openssl rand -hex 32)
+   code=$(curl -q -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p/profile/$invalid_token/client-tun.json")
+   [[ $code == 404 ]] || fail "Invalid remote profile token health check failed (HTTP $code)."
+   log 'Remote profile authentication/availability check passed.'
+  fi
+ fi
  printf '\nURL: https://%s:%s/\nUsername: admin\nTemporary password: %s\nLifetime: %s minutes from service start (includes checks).\nPassword is shown only once.\nClose early: sing-box-manager panel close\n' "$h" "$p" "$password" "$minutes"
  if [[ -s $D/subscription.token ]]; then warn 'Existing subscription token can access the subscription while the panel is open; use subscription off to revoke it.'; fi
  unset password
@@ -1308,7 +1325,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.14 ===
+=== sing-box Manager v2.0.15 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
