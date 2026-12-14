@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.17 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.18 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,12 +10,15 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.17
+MANAGER_VERSION=2.0.18
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
 PANEL=sing-box-manager-panel.service
 PANEL_DROPIN=/etc/systemd/system/$PANEL.d/90-on-demand.conf
+WEBAPI=sing-box-manager-web.service
+WEBJOB=sing-box-manager-web-action.service
+WEB_SOCKET=/run/sing-box-manager-web/api.sock
 TIMER=sing-box-manager-renew.timer
 TRAFFIC=sing-box-manager-traffic.service
 PROFILE_WEB=/var/www/sing-box-manager-profiles
@@ -27,7 +30,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.17
+sing-box-manager v2.0.18
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
@@ -51,6 +54,7 @@ sing-box-manager v2.0.17
   panel info|refresh|open [minutes]|close
     start=open; stop=close; password=open (new temporary password).
     Default 15 minutes; allowed 1-120. No boot startup.
+    Dynamic web dashboard by default. PANEL_STATIC=1 panel open for static fallback.
   subscription on|off|rotate|info  (legacy Shadowrocket, default account)
   user init | list | add NAME | disable NAME | enable NAME | password NAME
     init: migrate legacy account without changing passwords; enable local API and collector.
@@ -686,10 +690,27 @@ copy_panel_cert(){
  if command -v restorecon >/dev/null; then restorecon -RF "$N"; fi
 }
 nginx_conf(){
- local h p token='' sub=''; h=$(state domain); p=$(state panel_port)
+ local h p token='' sub='' web_api='' web_key; h=$(state domain); p=$(state panel_port)
  if [[ -s $D/subscription.token ]]; then
   token=$(cat "$D/subscription.token"); [[ $token =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid token.'
   sub="location = /sub/$token { auth_basic off; alias /var/www/sing-box-manager-subscription; default_type text/plain; }"
+ fi
+ if [[ -s $N/web-api.key ]]; then
+  web_key=$(cat "$N/web-api.key"); [[ $web_key =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid web session key.'
+  web_api="location = / { try_files /dashboard.html =404; }
+        location ^~ /api/ {
+            client_max_body_size 4k;
+            proxy_request_buffering on;
+            proxy_http_version 1.1;
+            proxy_set_header Connection close;
+            proxy_set_header Host \$http_host;
+            proxy_set_header Authorization \"\";
+            proxy_set_header X-SBM-Session $web_key;
+            proxy_set_header X-SBM-Admin \$remote_user;
+            proxy_connect_timeout 3s;
+            proxy_read_timeout 25s;
+            proxy_pass http://unix:$WEB_SOCKET:;
+        }"
  fi
  cat > "$N/nginx.conf" <<EOF
 user $NGROUP;
@@ -719,7 +740,7 @@ http {
         add_header X-Content-Type-Options nosniff always;
         add_header X-Frame-Options DENY always;
         add_header Referrer-Policy no-referrer always;
-        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" always;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" always;
         location / { try_files \$uri \$uri/ =404; }
         # Exact allowlist; no directory browsing or fallback to administrator files.
         location /profile/ { auth_basic off; return 404; }
@@ -731,24 +752,463 @@ http {
             try_files \$uri =404;
         }
         $sub
+        $web_api
     }
 }
 EOF
  chmod 0600 "$N/nginx.conf"
  /usr/sbin/nginx -t -c "$N/nginx.conf"
 }
+# Install a private, session-scoped API. The Unix socket is accessible only to root and nginx's group.
+# Action jobs are separate transient systemd units so panel expiry does not kill a configuration transaction.
+panel_web_install(){
+ install -d -m 0755 "$BIN"
+ cat > "$BIN/web-api.py.new" <<'PYWEB'
+#!/usr/bin/env python3
+"""Local, administrator-only HTTP API. No public TCP listener or arbitrary shell."""
+import base64
+import urllib.parse
+import datetime as dt
+import hmac
+import http.server
+import json
+import os
+import pathlib
+import re
+import secrets
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+D = pathlib.Path('/etc/sing-box-manager')
+N = pathlib.Path('/etc/nginx/sing-box-manager')
+BIN = pathlib.Path('/usr/local/lib/sing-box-manager')
+MANAGER = '/usr/local/sbin/sing-box-manager'
+SOCKET = pathlib.Path('/run/sing-box-manager-web/api.sock')
+JOB = D / 'web-action.json'
+LOG = D / 'web-action.log'
+AUDIT = D / 'web-action-audit.jsonl'
+JOB_UNIT = 'sing-box-manager-web-action.service'
+NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}\Z')
+ACTIVE = {'active', 'activating', 'reloading', 'deactivating'}
+FILES = ('client.json', 'client-tun.json', 'client-mixed.json', 'shadowrocket.txt')
+UTC = dt.timezone.utc
+
+
+def now():
+    return dt.datetime.now(UTC).isoformat()
+
+
+def state():
+    return json.loads((D / 'state.json').read_text())
+
+
+def atomic_json(path, data):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def unit_state(unit):
+    try:
+        r = subprocess.run(['/usr/bin/systemctl', 'show', '-p', 'ActiveState', '--value', unit],
+                           capture_output=True, text=True, timeout=3)
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else 'unknown'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unknown'
+
+
+def users(s):
+    legacy = s.get('legacy_profile', {})
+    return {'user': {'enabled': True, 'profile': legacy.get('profile', False), 'token': legacy.get('token', '')},
+            **s.get('accounts', {})}
+
+
+def public_users(s):
+    result = []
+    for name, u in users(s).items():
+        w = s.get('warp', {}).get(name, {})
+        enabled = bool(u['enabled'])
+        profile = bool(u.get('profile'))
+        token = u.get('token', '')
+        urls = {}
+        if enabled and profile and re.fullmatch(r'[0-9a-f]{64}', token):
+            base = f'https://{s["domain"]}:{s["panel_port"]}/profile/{token}/'
+            urls = {f: base + f for f in FILES}
+        result.append({'name': name, 'enabled': enabled, 'profile': profile, 'urls': urls,
+                       'warp': 'enabled' if w.get('enabled') else 'disabled' if w else 'none'})
+    return result
+
+
+def traffic():
+    result = {'available': False, 'rows': [], 'days': [], 'meta': {}, 'error': None}
+    if not (D / 'traffic.sqlite3').is_file():
+        return result
+    day = dt.datetime.now(UTC).date()
+    today = day.isoformat()
+    month = today[:7] + '%'
+    start = (day - dt.timedelta(days=29)).isoformat()
+    try:
+        with sqlite3.connect((D / 'traffic.sqlite3').as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')  # all queries from one consistent WAL snapshot
+            for row in db.execute('''SELECT user,protocol,
+                sum(CASE WHEN day=? THEN up ELSE 0 END),sum(CASE WHEN day=? THEN down ELSE 0 END),
+                sum(CASE WHEN day LIKE ? THEN up ELSE 0 END),sum(CASE WHEN day LIKE ? THEN down ELSE 0 END),
+                sum(up),sum(down) FROM daily GROUP BY user,protocol ORDER BY user,protocol''', (today, today, month, month)):
+                u, p, *v = row
+                result['rows'].append({'user': u, 'protocol': p, 'today': v[0:2], 'month': v[2:4], 'total': v[4:6]})
+            found = {d: [u, n] for d, u, n in db.execute('SELECT day,sum(up),sum(down) FROM daily WHERE day>=? AND day<=? GROUP BY day', (start,today))}
+            result['days'] = [{'day': d.isoformat(), 'up': found.get(d.isoformat(), [0, 0])[0], 'down': found.get(d.isoformat(), [0, 0])[1]}
+                              for d in (day-dt.timedelta(days=i) for i in range(29, -1, -1))]
+            meta = dict(db.execute('SELECT key,value FROM meta'))
+            result['meta'] = {k: meta[k] for k in ('status', 'last_connect_utc', 'last_disconnect_utc', 'last_event_utc', 'disconnects', 'warning') if k in meta}
+            result['available'] = True
+    except (sqlite3.Error, OSError):
+        result = {'available': False, 'rows': [], 'days': [], 'meta': {}, 'error': '数据库暂不可读，请稍后重试'}
+    return result
+
+
+def job_status():
+    try:
+        j = json.loads(JOB.read_text())
+    except (OSError, ValueError):
+        return None
+    if j.get('state') in ('queued', 'running') and unit_state(JOB_UNIT) not in ACTIVE:
+        # systemd may still be starting a freshly queued task; do not mark it interrupted immediately.
+        if time.time() - j.get('epoch', 0) > 10:
+            j = dict(j, state='interrupted', message='任务未正常结束。请检查服务和 CLI 状态后重试。')
+    return {k: j[k] for k in ('id', 'action', 'name', 'state', 'created', 'finished', 'message') if k in j}
+
+
+def status():
+    s = state()
+    c = s.get('cdn')
+    cdn = None
+    if c:
+        cdn = {k: c[k] for k in ('domain', 'port', 'enabled', 'cert_mode')}
+        cid = c.get('cert_id', '')
+        if re.fullmatch(r'[0-9a-f]{32}', cid):
+            try:
+                r = subprocess.run(['/usr/bin/openssl', 'x509', '-in', str(D/'certs'/(cid+'.pem')), '-noout', '-enddate'],
+                                   capture_output=True, text=True, timeout=3)
+                if r.returncode == 0:
+                    cdn['expires'] = r.stdout.strip().removeprefix('notAfter=')
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return {'time': now(), 'accounting': 'accounting' in s, 'users': public_users(s),
+            'protocols': [{'name': p, 'port': s['ports'][p]} for p in s.get('enabled', [])],
+            'proxy': unit_state('sing-box-manager-proxy.service'),
+            'collector': unit_state('sing-box-manager-traffic.service'),
+            'traffic': traffic(), 'cdn': cdn, 'job': job_status()}
+
+
+# This mapping is the only mutation surface. No path, flags, shell, passwords or arbitrary arguments from HTTP.
+USER_OPS = {'user.add': ('user', 'add'), 'user.enable': ('user', 'enable'),
+            'user.disable': ('user', 'disable'), 'user.password': ('user', 'password'),
+            **{'profile.' + op: ('profile', op) for op in ('on', 'off', 'rotate', 'revoke')},
+            **{'warp.' + op: ('warp', 'client', op) for op in ('enable', 'disable', 'reset')}}
+CDN_OPS = {'cdn.' + op: ('cdn', op) for op in ('enable', 'disable', 'test')}
+
+
+class BadRequest(Exception):
+    pass
+
+
+def command(data, s):
+    if not isinstance(data, dict) or set(data) - {'action','name','confirm','accept_terms'}:
+        raise BadRequest('请求格式错误')
+    action, name = data.get('action'), data.get('name', '')
+    if not isinstance(action, str) or not isinstance(name, str) or data.get('confirm') is not True:
+        raise BadRequest('请确认操作')
+    if action in USER_OPS:
+        if 'accounting' not in s:
+            raise BadRequest('请先在 SSH 中执行 sing-box-manager user init')
+        if not NAME.fullmatch(name):
+            raise BadRequest('用户名仅允许 1–32 位字母、数字、下划线及连字符，首位为字母或数字')
+        ac = users(s)
+        if action == 'user.add':
+            if name in ac:
+                raise BadRequest('用户已存在或名称保留')
+        elif name not in ac:
+            raise BadRequest('用户不存在')
+        if name == 'user' and action in ('user.enable', 'user.disable', 'user.password'):
+            raise BadRequest('默认用户密码及状态请使用 SSH 管理')
+        if action.startswith('warp.') and action != 'warp.disable' and not ac[name]['enabled']:
+            raise BadRequest('请先启用用户')
+        stdin = ''
+        if action in ('warp.enable', 'warp.reset'):
+            # Always require explicit terms acceptance; CLI consumes only if registration is needed.
+            if data.get('accept_terms') is not True:
+                raise BadRequest('请确认 Cloudflare WARP 服务条款')
+            stdin = 'RESET\ny\n' if action == 'warp.reset' else 'y\n'
+        return [MANAGER, *USER_OPS[action], name], stdin
+    if action in CDN_OPS and not name:
+        if 'cdn' not in s:
+            raise BadRequest('请先使用 SSH 执行 cdn setup')
+        return [MANAGER, *CDN_OPS[action]], ''
+    raise BadRequest('不支持的操作')
+
+
+def start_job(data):
+    command(data, state())
+    current = job_status()
+    if unit_state(JOB_UNIT) in ACTIVE or (current and current['state'] in ('queued','running')):
+        raise BadRequest('已有管理任务运行中，请等待完成')
+    j = {'id': secrets.token_hex(16), 'action': data['action'], 'name': data.get('name', ''),
+         'state': 'queued', 'created': now(), 'epoch': time.time()}
+    atomic_json(JOB, j)
+    # The action survives expiry/close of the web panel. Manager's existing flock serializes CLI and web.
+    try:
+        r = subprocess.run(['/usr/bin/systemd-run', '--quiet', '--collect', '--unit='+JOB_UNIT,
+                            '--property=Type=exec', '--property=UMask=0077',
+                            '--property=StandardOutput=null', '--property=StandardError=null',
+                            '/usr/bin/python3', str(BIN/'web-api.py'), 'job', j['id'],
+                            j['action'], j['name'] or '-', 'yes' if data.get('accept_terms') is True else 'no'],
+                           capture_output=True, timeout=10)
+        if r.returncode != 0:
+            raise BadRequest('systemd 未能启动管理任务，请检查 CLI 或 systemd 状态')
+    except (OSError, subprocess.TimeoutExpired):
+        raise BadRequest('任务提交状态未知，请查看任务状态再重试')
+    return job_status()
+
+
+def run_job(jid, action, name, terms):
+    j = json.loads(JOB.read_text())
+    if not re.fullmatch(r'[0-9a-f]{32}', jid) or j['id'] != jid or j['state'] != 'queued' or j['action'] != action or j['name'] != name:
+        raise SystemExit('Invalid job')
+    j['state'] = 'running'
+    atomic_json(JOB, j)
+    try:
+        argv, stdin = command({'action': action, 'name': name, 'confirm': True, 'accept_terms': terms == 'yes'}, state())
+        # Keep only last operation diagnostic output, root-readable; CLI may print subscription credentials.
+        with open(LOG, 'w', opener=lambda p, flags: os.open(p, flags, 0o600)) as log:
+            os.fchmod(log.fileno(), 0o600)
+            r = subprocess.run(argv, input=stdin, text=True, stdout=log, stderr=subprocess.STDOUT,
+                               env={'PATH':'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C','HOME':'/root'})
+        j['state'] = 'success' if r.returncode == 0 else 'failed'
+        j['message'] = '操作完成' if r.returncode == 0 else f'操作失败（退出码 {r.returncode}），请在 SSH 查看 {LOG}'
+    except Exception:
+        j['state'] = 'failed'
+        j['message'] = '操作未完成，请在 SSH 检查管理状态及日志'
+    j['finished'] = now()
+    atomic_json(JOB, j)
+    if AUDIT.exists() and AUDIT.stat().st_size > 1024*1024:
+        os.replace(AUDIT, AUDIT.with_suffix('.jsonl.1'))
+    with open(AUDIT, 'a', opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(json.dumps({k:j[k] for k in ('id','action','name','state','created','finished')})+'\n')
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = 'SBM'
+    sys_version = ''
+    def log_message(self, *args):
+        pass  # never log URLs, request bodies, secrets or headers
+    def reply(self, code, data):
+        raw = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(raw)))
+        self.send_header('Cache-Control', 'no-store, private')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        self.wfile.write(raw)
+    def one(self, key):
+        vals = self.headers.get_all(key) or []
+        return vals[0] if len(vals) == 1 else ''
+    def auth(self):
+        key = self.one('X-SBM-Session')
+        if not key or not hmac.compare_digest(key.encode(), self.server.key.encode()) or self.one('X-SBM-Admin') != 'admin':
+            self.reply(403, {'error':'Forbidden'})
+            return False
+        if self.one('Host').lower() != self.server.host:
+            self.reply(403, {'error':'Invalid host'})
+            return False
+        return True
+    def do_GET(self):
+        try:
+            if not self.auth(): return
+            if self.path == '/api/status':
+                return self.reply(200, dict(status(), csrf=self.server.csrf))
+            url = urllib.parse.urlsplit(self.path)
+            if url.path == '/api/qr':
+                q = urllib.parse.parse_qs(url.query, max_num_fields=2)
+                if set(q) != {'user','file'} or any(len(v)!=1 for v in q.values()) or q['file'][0] not in FILES:
+                    return self.reply(400, {'error':'Invalid QR request'})
+                item = next((u for u in public_users(state()) if u['name']==q['user'][0]), None)
+                link = item['urls'].get(q['file'][0]) if item else None
+                if not link: return self.reply(404, {'error':'订阅未启用'})
+                r = subprocess.run(['/usr/bin/qrencode','-t','PNG','-o','-','-l','M','-m','4'], input=link.encode(), capture_output=True, timeout=5, check=True)
+                return self.reply(200, {'png':base64.b64encode(r.stdout).decode()})
+            self.reply(404, {'error':'Not found'})
+        except (BrokenPipeError, ConnectionResetError): pass
+        except Exception:
+            self.reply(500, {'error':'无法读取管理状态'})
+    def do_POST(self):
+        try:
+            if not self.auth(): return
+            if self.path != '/api/action': return self.reply(404, {'error':'Not found'})
+            if self.one('Origin') != 'https://' + self.server.host or not hmac.compare_digest(self.one('X-SBM-CSRF').encode(), self.server.csrf.encode()):
+                return self.reply(403, {'error':'CSRF check failed'})
+            if self.one('Content-Type').split(';')[0].strip().lower() != 'application/json' or self.headers.get('Transfer-Encoding'):
+                return self.reply(415, {'error':'JSON required'})
+            n = self.one('Content-Length')
+            if not n.isdigit() or not 0 < int(n) <= 4096:
+                return self.reply(400, {'error':'Invalid request length'})
+            data = json.loads(self.rfile.read(int(n)))
+            self.reply(202, {'job':start_job(data)})
+        except (BadRequest, ValueError, UnicodeError) as e:
+            self.reply(400, {'error':str(e) if isinstance(e, BadRequest) else '请求格式错误'})
+        except (BrokenPipeError, ConnectionResetError): pass
+        except Exception:
+            self.reply(500, {'error':'管理操作提交失败'})
+
+
+class Server(socketserver.UnixStreamServer):
+    # Single-threaded: submission and state checks cannot race with each other. Nginx buffers requests.
+    def get_request(self):
+        sock, addr = super().get_request()
+        sock.settimeout(10)
+        return sock, addr
+    def handle_error(self, request, client_address):
+        pass
+
+
+def serve():
+    key = (N/'web-api.key').read_text().strip()
+    if not re.fullmatch(r'[0-9a-f]{64}', key): raise SystemExit('Invalid panel session')
+    s = state()
+    SOCKET.unlink(missing_ok=True)
+    with Server(str(SOCKET), Handler) as server:
+        server.key = key
+        server.csrf = secrets.token_hex(32)
+        server.host = f'{s["domain"]}:{s["panel_port"]}'.lower()
+        os.chmod(SOCKET, 0o660)
+        server.serve_forever()
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    if sys.argv[1:] == ['serve']:
+        serve()
+    elif len(sys.argv) == 6 and sys.argv[1] == 'job':
+        run_job(sys.argv[2], sys.argv[3], '' if sys.argv[4]=='-' else sys.argv[4], sys.argv[5])
+    else:
+        raise SystemExit('serve | job (internal only)')
+PYWEB
+ /usr/bin/python3 -m py_compile "$BIN/web-api.py.new" || fail 'Web API syntax check failed.'
+ chmod 0700 "$BIN/web-api.py.new"; mv -f "$BIN/web-api.py.new" "$BIN/web-api.py"
+ cat > "$WEB/dashboard.html.new" <<'HTMLWEB'
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box Manager · 管理面板</title><link rel="stylesheet" href="/dashboard.css"><script defer src="/dashboard.js"></script></head><body><main>
+<header><div><p class="eyebrow">SING-BOX MANAGER · v2.0.18</p><h1>管理面板</h1><p class="muted">临时会话 · HTTPS · 仅管理员</p></div><a href="/index.html">原版配置与节点二维码</a></header>
+<nav aria-label="管理模块"><button data-tab="overview" aria-pressed="true">概览</button><button data-tab="users">用户管理</button><button data-tab="profiles">订阅管理</button><button data-tab="traffic">流量统计</button><button data-tab="lines">线路 / CDN</button></nav>
+<div class="session"><span id="connection" role="status">正在读取服务器状态…</span><button id="reload" class="secondary">刷新</button><label><input type="checkbox" id="autorefresh" checked> 自动刷新（5 秒）</label></div>
+<div id="job" class="notice" hidden role="status"></div><div id="message" role="status" class="notice" hidden></div>
+<section id="content" aria-label="模块内容"><p>正在读取数据…</p></section>
+<dialog id="qr"><h2>订阅二维码</h2><p>二维码包含订阅凭证，请勿分享。</p><img id="qrimg" alt="订阅地址二维码"><p id="qrname"></p><button id="qrclose">关闭</button></dialog>
+<footer>统计时间为 UTC；WARP 客户端直连不经过 VPS。临时面板到期会关闭，不影响已运行的代理及已提交的管理任务。</footer>
+</main></body></html>
+HTMLWEB
+ cat > "$WEB/dashboard.css.new" <<'CSSWEB'
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172638;font:15px/1.6 system-ui,-apple-system,sans-serif}main{max-width:1160px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap;margin:6px 0 20px}h1{font-size:30px;margin:2px 0}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}p{margin:5px 0 12px}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.1em;color:#365e7e}.muted,small,footer{color:#5b6878}a{color:#165d85}nav,.session,.actions,.line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}nav{border-bottom:1px solid #cdd7e0;padding-bottom:12px;margin-bottom:12px}.session{margin-bottom:12px}.session span{flex:1}button{font:inherit;line-height:1.4;padding:7px 12px;border:1px solid #215775;border-radius:6px;background:#215775;color:white;cursor:pointer}button.secondary,nav button{background:white;color:#215775;border-color:#c6d3de}nav button[aria-pressed=true]{background:#215775;color:white;border-color:#215775}button.danger{background:#fff;color:#a32c2c;border-color:#dcb9b9}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #4aa0cb;outline-offset:2px}.card,.notice{background:white;border:1px solid #d8e0e8;border-radius:10px;padding:18px;margin-bottom:14px}.notice{padding:12px 16px;border-left:4px solid #66859d;white-space:pre-wrap;overflow-wrap:anywhere}.notice.error{border-left-color:#a32c2c}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}.metric{font-size:27px;font-weight:650;font-variant-numeric:tabular-nums}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid #e3e9ef}th{background:#f1f4f8;font-size:13px}.num{font-variant-numeric:tabular-nums;white-space:nowrap}td .actions{min-width:145px}input[type=text],select{font:inherit;padding:8px;border:1px solid #b9c7d3;border-radius:6px;min-width:130px;max-width:100%;background:white;color:#172638}.url{flex:1;min-width:180px;width:100%;font-family:monospace;font-size:12px}.line{margin:8px 0}.line strong{min-width:130px}meter{width:100%;height:16px;accent-color:#266d80}.trend td{padding:5px 10px}.trend{min-width:460px}.trend meter{min-width:110px}.good{color:#166645}.bad{color:#a32c2c}.tag{font-size:12px;border:1px solid #cbd5df;border-radius:4px;padding:1px 6px}footer{font-size:13px;margin-top:20px}dialog{max-width:min(400px,95%);border:1px solid #cad4dd;border-radius:12px;padding:22px}dialog::backdrop{background:#17263888}#qrimg{display:block;width:250px;max-width:100%;margin:auto}#qrname{overflow-wrap:anywhere}@media(max-width:650px){main{padding:14px}h1{font-size:25px}.card{padding:12px}.line strong{width:100%}.url{min-width:0}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{font-size:21px}}
+CSSWEB
+ cat > "$WEB/dashboard.js.new" <<'JSWEB'
+'use strict';
+const $=id=>document.getElementById(id);
+let data=null, tab='overview', period='month', selected='', loading=false, posting=false, addDraft='', lastJob='';
+const names={'client.json':'综合 TUN + Mixed','client-tun.json':'纯 TUN（SFM）','client-mixed.json':'纯 Mixed','shadowrocket.txt':'Shadowrocket'};
+const labels={'user.add':'新增用户','user.enable':'启用用户','user.disable':'禁用用户','user.password':'更换代理密码','profile.on':'开启订阅','profile.off':'暂停订阅','profile.rotate':'轮换 Token','profile.revoke':'撤销订阅','warp.enable':'启用 WARP','warp.disable':'禁用 WARP','warp.reset':'重注册 WARP','cdn.enable':'启用 CDN','cdn.disable':'禁用 CDN','cdn.test':'检测 CDN'};
+const gi=n=>`${(Number(n||0)/1073741824).toFixed(3)} GiB`;
+const sum=(rows,p)=>rows.reduce((a,r)=>[a[0]+Number(r[p][0]),a[1]+Number(r[p][1])],[0,0]);
+function el(tag,text,cls){const x=document.createElement(tag);if(text!==undefined)x.textContent=text;if(cls)x.className=cls;return x;}
+function append(parent,...kids){kids.forEach(k=>parent.append(k));return parent;}
+function button(text,fn,cls='secondary',disabled=false){let b=el('button',text,cls);b.type='button';b.disabled=disabled;b.addEventListener('click',fn);return b;}
+function card(title){return append(el('div',undefined,'card'),el('h2',title));}
+function table(headers,rows,cls=''){const t=el('table',undefined,cls), head=el('thead'),h=el('tr');headers.forEach(v=>h.append(el('th',v)));head.append(h);t.append(head);const body=el('tbody');rows.forEach(r=>{let tr=el('tr');r.forEach(v=>{let td=el('td');td.append(v instanceof Node?v:document.createTextNode(String(v)));tr.append(td)});body.append(tr)});t.append(body);return append(el('div',undefined,'scroll'),t);}
+function msg(text,bad=false){let x=$('message');x.hidden=!text;x.textContent=text;x.classList.toggle('error',bad);}
+function busy(){return posting||['queued','running'].includes(data?.job?.state);}
+function jobBanner(){let j=data?.job,x=$('job');x.hidden=!j;if(!j)return;let state={queued:'排队中',running:'执行中',success:'成功',failed:'失败',interrupted:'中断'}[j.state]||j.state;x.textContent=`最近操作：${labels[j.action]||j.action} ${j.name||''} · ${state}${j.message?' — '+j.message:''}`;x.classList.toggle('error',['failed','interrupted'].includes(j.state));}
+async function request(path,opts={}){const r=await fetch(path,{cache:'no-store',credentials:'same-origin',...opts});if(r.status===401)throw Error('管理员会话已关闭或密码失效，请重新开启临时面板。');let j;try{j=await r.json()}catch{throw Error(`服务器响应异常（HTTP ${r.status}）`)}if(!r.ok)throw Error(j.error||`HTTP ${r.status}`);return j;}
+async function refresh(){if(loading)return;loading=true;try{data=await request('/api/status');$('connection').textContent='已连接 · UTC '+data.time.replace('T',' ').slice(0,19);$('connection').className='good';if(data.job?.id!==lastJob){lastJob=data.job?.id||'';}jobBanner();render();}catch(e){$('connection').textContent=e.message;$('connection').className='bad';}finally{loading=false;}}
+async function action(a,n=''){
+ if(busy()||!data)return;
+ let notes={ 'user.disable':'将禁用该用户的 VPS 代理和订阅，其他连接可能短暂中断。已下载的 WARP 凭证仍有效。','user.password':'将更换代理密码，旧配置将无法连接。需要刷新订阅；可能短暂中断其他连接。','user.add':'会重启代理服务，现有连接可能短暂中断。','user.enable':'会重启代理服务，现有连接可能短暂中断。','profile.rotate':'旧订阅 URL 立即失效；已下载的代理密码不会失效。','profile.revoke':'旧订阅 URL 立即失效并关闭订阅；不撤销已下载的代理密码或 WARP 私钥。','profile.off':'暂停下载配置；已下载配置仍可使用。','warp.enable':'同意 Cloudflare WARP 服务条款，并允许使用非官方 wgcf 为本人设备注册或复用凭证。','warp.reset':'同意 Cloudflare WARP 服务条款并重新注册本人设备；旧 WARP 凭证不会被远程撤销。','warp.disable':'只从订阅移除 WARP，已下载的凭证仍可使用。','cdn.enable':'可能重启代理服务及采集器，连接可能短暂中断。','cdn.disable':'可能重启代理服务，CDN 节点将从新配置中移除。'};
+ if(!confirm(`${labels[a]} ${n}\n${notes[a]||'确认执行此操作？'}`))return;
+ posting=true;render();msg('');try{let j=await request('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-SBM-CSRF':data.csrf},body:JSON.stringify({action:a,name:n,confirm:true,accept_terms:['warp.enable','warp.reset'].includes(a)})});data.job=j.job;jobBanner();if(a==='user.add')addDraft='';msg('任务已提交，请查看上方状态。');}catch(e){msg(e.message,true);}finally{posting=false;await refresh();render();}}
+function act(a,n,disabled=false,danger=false){return button(labels[a],()=>action(a,n),danger?'danger':'secondary',busy()||disabled);}
+function statusText(s){return el('span',s==='active'?'运行中':s==='inactive'?'已停止':s==='failed'?'失败':s||'未知',s==='active'?'good':'bad');}
+function metric(name,v){return append(el('div',undefined,'card'),el('small',name),el('div',v,'metric'));}
+function overview(root){let t=data.traffic,rows=t.rows;let d=sum(rows,'today'),m=sum(rows,'month'),l=sum(rows,'total');root.append(append(el('div',undefined,'grid'),metric('今日流量 · UTC',t.available?gi(d[0]+d[1]):'未采集'),metric('本月流量',t.available?gi(m[0]+m[1]):'未采集'),metric('累计流量',t.available?gi(l[0]+l[1]):'未采集'),metric('启用用户',`${data.users.filter(u=>u.enabled).length} / ${data.users.length}`)));let c=card('服务状态');c.append(append(el('p'),el('strong','sing-box：'),statusText(data.proxy)),append(el('p'),el('strong','流量采集：'),statusText(data.collector)));c.append(el('p',data.accounting?'已启用多用户统计。':'尚未初始化，请在 SSH 执行 sing-box-manager user init，再重新打开面板。','muted'));root.append(c);trend(root,7);}
+function userView(root){let c=card('用户管理');if(!data.accounting)c.append(el('p','先在 SSH 执行 sing-box-manager user init。'));let input=el('input');input.type='text';input.placeholder='例如 macbook';input.maxLength=32;input.value=addDraft;input.addEventListener('input',()=>addDraft=input.value);let add=button('新增用户',()=>{if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(addDraft)){msg('用户名仅允许 1–32 位字母、数字、下划线及连字符。',true);return;}action('user.add',addDraft)},'primary',busy()||!data.accounting);c.append(append(el('div',undefined,'line'),input,add));c.append(table(['用户','代理状态','订阅','WARP','操作'],data.users.map(u=>[u.name,u.enabled?'已启用':'已禁用',u.profile?'已启用':'关闭',u.warp==='enabled'?'已启用':u.warp==='disabled'?'保留凭证':'未配置',append(el('div',undefined,'actions'),act(u.enabled?'user.disable':'user.enable',u.name,u.name==='user'||!data.accounting,u.enabled),act('user.password',u.name,u.name==='user'||!data.accounting,true),act(u.warp==='enabled'?'warp.disable':'warp.enable',u.name,!data.accounting||(!u.enabled&&u.warp!=='enabled')),act('warp.reset',u.name,!data.accounting||!u.enabled||u.warp==='none',true))])));c.append(el('p','默认 user 的代理密码及状态仍通过 SSH 管理。WARP 不支持在本面板远程撤销已下载的凭证。','muted'));root.append(c);}
+async function copy(input){try{await navigator.clipboard.writeText(input.value);msg('已复制订阅 URL，请妥善保管。')}catch{input.select();msg('请手动复制选中的 URL。')}}
+async function showQR(user,file){try{let j=await request('/api/qr?'+new URLSearchParams({user,file}));$('qrimg').src='data:image/png;base64,'+j.png;$('qrname').textContent=user+' · '+names[file];$('qr').showModal()}catch(e){msg(e.message,true)}}
+function profiles(root){let c=card('独立用户订阅');let select=el('select');data.users.forEach(u=>{let o=el('option',u.name);o.value=u.name;select.append(o)});if(!data.users.some(u=>u.name===selected))selected=data.users[0]?.name||'';select.value=selected;select.addEventListener('change',()=>{selected=select.value;render()});let u=data.users.find(u=>u.name===selected);c.append(append(el('div',undefined,'line'),el('strong','选择用户'),select));if(u){c.append(append(el('div',undefined,'actions'),act(u.profile?'profile.off':'profile.on',u.name,!data.accounting,u.profile),act('profile.rotate',u.name,!data.accounting,true),act('profile.revoke',u.name,!data.accounting,true)));c.append(el('p',u.enabled?(u.profile?'订阅已启用，地址只在临时面板开放期间可访问。':'订阅关闭。'):'用户已禁用，订阅不可访问。','muted'));Object.entries(u.urls).forEach(([file,url])=>{let input=el('input',undefined,'url');input.type='text';input.readOnly=true;input.value=url;input.setAttribute('aria-label',names[file]+' URL');let a=el('a','下载');a.href=url;a.download=file;a.rel='noreferrer';c.append(append(el('div',undefined,'line'),el('strong',names[file]),input,button('复制',()=>copy(input)),button('二维码',()=>showQR(u.name,file)),a))});}c.append(el('p','订阅 URL 等同于访问密码。轮换 Token 不会撤销已下载的代理凭证。','muted'));root.append(c);}
+function trend(root,days){let c=card(`最近 ${days} 天流量（UTC）`);if(!data.traffic.available){c.append(el('p','暂无可读流量数据库。'));root.append(c);return;}let rows=data.traffic.days.slice(-days),max=Math.max(1,...rows.map(r=>r.up+r.down));c.append(table(['日期','合计趋势','上传','下载','合计'],rows.map(r=>{let m=el('meter');m.max=max;m.value=r.up+r.down;m.setAttribute('aria-label',gi(r.up+r.down));return [r.day,m,gi(r.up),gi(r.down),gi(r.up+r.down)]}),'trend'));root.append(c);}
+function trafficView(root){let c=card('流量统计');let controls=el('div',undefined,'actions');Object.entries({today:'今日',month:'本月',total:'累计'}).forEach(([v,l])=>controls.append(button(l,()=>{period=v;render()},v===period?'primary':'secondary')));c.append(controls);if(!data.traffic.available){c.append(el('p',data.traffic.error||'暂无流量数据。请检查采集服务。'));root.append(c);return;}let rows=data.traffic.rows, totals=new Map(data.users.map(u=>[u.name,[0,0]]));for(let r of rows){let v=totals.get(r.user)||[0,0];totals.set(r.user,[v[0]+r[period][0],v[1]+r[period][1]])}let s=sum(rows,period);c.append(el('h3',`合计 ${gi(s[0]+s[1])}`));c.append(table(['用户','上传','下载','合计'],[...totals.entries()].map(([n,[u,d]])=>[n,gi(u),gi(d),gi(u+d)])));c.append(el('h3','按用户 / 协议'));c.append(table(['用户','协议','上传','下载','合计'],rows.map(r=>[r.user,r.protocol,gi(r[period][0]),gi(r[period][1]),gi(r[period][0]+r[period][1])])));let m=data.traffic.meta;c.append(el('p',`采集状态：${m.status||'未知'}；最后事件 UTC：${m.last_event_utc||'暂无'}；断线次数：${m.disconnects||'0'}。`,'muted'));if(m.warning)c.append(el('p',m.warning,'bad'));c.append(el('p','按代理业务字节统计，可能因断线或重启漏记；不等于 VPS 计费流量。不包含 WARP 直连。','muted'));root.append(c);trend(root,30);}
+function lines(root){let c=card('代理线路');c.append(table(['协议','端口','状态'],data.protocols.map(p=>[p.name,p.port,data.proxy==='active'?'已配置 / 服务运行中':'已配置 / 服务未确认运行'])));c.append(el('p','WARP 为客户端独立出口，按用户启用。','muted'));root.append(c);let d=card('Cloudflare CDN');if(data.cdn){let x=data.cdn;d.append(el('p',`${x.domain}:${x.port} · ${x.enabled?'已启用':'已禁用'} · ${x.cert_mode}`),el('p',`证书到期：${x.expires||'无法读取'}`),append(el('div',undefined,'actions'),act(x.enabled?'cdn.disable':'cdn.enable','',false,x.enabled),act('cdn.test','',!x.enabled)));}else d.append(el('p','未配置 CDN。请在 SSH 运行 sing-box-manager cdn setup。'));d.append(el('p','证书申请、续期、DNS 设置和防火墙仍通过 SSH 管理；页面不会接收 Cloudflare API Token。','muted'));root.append(d);}
+function render(){if(!data)return;let root=$('content');let focused=document.activeElement;if(focused?.tagName==='INPUT'&&root.contains(focused)&&!posting)return;root.replaceChildren();({overview,users:userView,profiles,traffic:trafficView,lines}[tab])(root);}
+document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',()=>{tab=b.dataset.tab;document.querySelectorAll('nav button').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));render()}));$('reload').addEventListener('click',refresh);$('qrclose').addEventListener('click',()=>$('qr').close());$('qr').addEventListener('close',()=>{$('qrimg').removeAttribute('src')});refresh();setInterval(()=>{if($('autorefresh').checked&&!posting&&!document.hidden)refresh()},5000);
+JSWEB
+ local f
+ for f in dashboard.html dashboard.css dashboard.js; do
+  chown root:"$NGROUP" "$WEB/$f.new"; chmod 0640 "$WEB/$f.new"; mv -f "$WEB/$f.new" "$WEB/$f"
+ done
+ if command -v restorecon >/dev/null; then restorecon -RF "$WEB" "$BIN"; fi
+ openssl rand -hex 32 > "$N/web-api.key"; chmod 0600 "$N/web-api.key"
+ cat > "/etc/systemd/system/$WEBAPI" <<EOF
+[Unit]
+Description=sing-box Manager private web API
+PartOf=$PANEL
+StopWhenUnneeded=yes
+[Service]
+Type=simple
+User=root
+Group=$NGROUP
+UMask=0077
+RuntimeDirectory=sing-box-manager-web
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/python3 $BIN/web-api.py serve
+Restart=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=$D /run/sing-box-manager-web
+RestrictAddressFamilies=AF_UNIX
+TimeoutStopSec=5s
+EOF
+ chmod 0644 "/etc/systemd/system/$WEBAPI"
+}
 # Systemd enforces the deadline even after the SSH session exits. No persistent plaintext password.
 panel_policy(){
- local minutes=$1
+ local minutes=$1 dependency=''
+ if [[ -s $N/web-api.key ]]; then
+  dependency="[Unit]
+Requires=$WEBAPI
+After=$WEBAPI"
+ fi
  install -d -m 0755 "$(dirname "$PANEL_DROPIN")"
  cat > "$PANEL_DROPIN" <<EOF
+$dependency
 [Service]
 Restart=no
 RuntimeMaxSec=${minutes}min
 KillSignal=SIGTERM
 TimeoutStopSec=5s
 ExecStartPre=/usr/bin/test -s $N/htpasswd
-ExecStopPost=/usr/bin/rm -f $N/htpasswd $D/panel-login.txt
+ExecStopPost=/usr/bin/rm -f $N/htpasswd $D/panel-login.txt $N/web-api.key
+ExecStopPost=-/usr/bin/systemctl --no-block stop $WEBAPI
 EOF
  chmod 0644 "$PANEL_DROPIN"
  systemctl daemon-reload
@@ -756,10 +1216,11 @@ EOF
 panel_close(){
  # Stop first, then invalidate any legacy login and disable startup on boot.
  systemctl disable --now "$PANEL" || fail 'Cannot stop/disable panel; inspect systemctl status.'
- rm -f "$N/htpasswd" "$D/panel-login.txt"
+ if [[ -f /etc/systemd/system/$WEBAPI ]]; then systemctl stop "$WEBAPI" || fail 'Cannot stop web API.'; fi
+ rm -f "$N/htpasswd" "$D/panel-login.txt" "$N/web-api.key"
  panel_policy 15
  systemctl reset-failed "$PANEL" 2>/dev/null || true
- log 'Panel closed; previous login invalidated. Proxy and certificate timer unchanged.'
+ log 'Panel closed; previous login invalidated. Proxy and certificate timer unchanged. Submitted web actions continue independently.'
 }
 panel_open() (
  local minutes=${1:-15} password h p code path ok=0
@@ -767,10 +1228,11 @@ panel_open() (
  h=$(state domain); p=$(state panel_port)
  panel_close
  # Never leave a running panel or reusable login after a failed open.
- trap 'if [[ $ok != 1 ]]; then systemctl stop "$PANEL" || warn "Cannot stop panel; inspect systemctl status immediately."; rm -f "$N/htpasswd" "$D/panel-login.txt"; fi' EXIT
+ trap 'if [[ $ok != 1 ]]; then systemctl stop "$PANEL" || warn "Cannot stop panel; inspect systemctl status immediately."; systemctl stop "$WEBAPI" 2>/dev/null || true; rm -f "$N/htpasswd" "$D/panel-login.txt" "$N/web-api.key"; fi' EXIT
  trap 'exit 130' INT
  trap 'exit 143' TERM
  free_port t "$p"
+ if [[ ${PANEL_STATIC:-0} != 1 ]]; then panel_web_install; else log 'Static panel fallback requested.'; fi
  panel_policy "$minutes"
  password=$(openssl rand -hex 18)
  printf '%s\n' "$password" | htpasswd -i -B -C 10 -c "$N/htpasswd" admin >/dev/null
@@ -780,12 +1242,18 @@ panel_open() (
  firewall "$p/tcp"
  systemctl start "$PANEL"; wait_active "$PANEL" || fail 'Panel did not start.'
  local paths=(/ /outbounds.json /client.json /client-tun.json /client-mixed.json)
+ if [[ -s $N/web-api.key ]]; then paths+=(/api/status /dashboard.html /dashboard.js /dashboard.css); fi
  for path in "${paths[@]}"; do
   code=$(curl -q -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p$path")
   [[ $code == 401 ]] || fail "Panel authentication check failed ($path: $code)."
  done
  code=$(printf 'user = "admin:%s"\n' "$password" | curl -q --config - -sS --max-time 10 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p/")
  [[ $code == 200 ]] || fail 'Authenticated page check failed.'
+ if [[ -s $N/web-api.key ]]; then
+  code=$(printf 'user = "admin:%s"\n' "$password" | curl -q --config - -sS --max-time 25 --resolve "$h:$p:127.0.0.1" --noproxy '*' -o /dev/null -w '%{http_code}' "https://$h:$p/api/status")
+  [[ $code == 200 ]] || fail "Dynamic Web API health check failed (HTTP $code). Inspect journalctl -u $WEBAPI; static fallback: PANEL_STATIC=1 sing-box-manager panel open $minutes"
+  log 'Dynamic Web API authentication and availability check passed.'
+ fi
  # Verify a published token without the admin password, and reject an unknown token.
  # Do not print secret paths in logs. Existing EXIT trap closes the panel on failure.
  if accounting_enabled; then
@@ -1629,18 +2097,19 @@ doctor(){
 }
 uninstall(){
  [[ -f $D/managed ]] || fail 'No managed installation.'
+ if systemctl is-active --quiet "$WEBJOB"; then fail 'Web action still running; retry after it completes.'; fi
  local confirm; read -rp 'Remove managed services, config, panel and versions? Type REMOVE: ' confirm
  [[ $confirm == REMOVE ]] || fail 'Cancelled.'
  if [[ -s $S && -s $C && -L $BIN/current ]]; then backup >&2; fi
  cdn_firewall off
- for u in "$TRAFFIC" "$TIMER" sing-box-manager-renew.service "$PANEL" "$UNIT"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
+ for u in "$TRAFFIC" "$TIMER" sing-box-manager-renew.service "$PANEL" "$WEBAPI" "$UNIT"; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
  rm -f "$PANEL_DROPIN"; rmdir "$(dirname "$PANEL_DROPIN")" 2>/dev/null || true
  rm -f "/etc/systemd/system/$TIMER" /etc/systemd/system/sing-box-manager-renew.service "/etc/systemd/system/$PANEL" "/etc/systemd/system/$UNIT" "$HOOK" "$SYS" "$SELF" /var/www/sing-box-manager-subscription
  if [[ -s $D/traffic.sqlite3 ]]; then
   local traffic_backup; traffic_backup=$(mktemp -d "$BACK/traffic-XXXXXX")
   /usr/bin/python3 -c 'import sqlite3,sys; a=sqlite3.connect(sys.argv[1]); b=sqlite3.connect(sys.argv[2]); a.backup(b); b.close(); a.close()' "$D/traffic.sqlite3" "$traffic_backup/traffic.sqlite3" || fail 'Traffic database backup failed; files retained.'
  fi
- rm -f "/etc/systemd/system/$TRAFFIC"
+ rm -f "/etc/systemd/system/$TRAFFIC" "/etc/systemd/system/$WEBAPI"
  rm -rf "$D" "$BIN" "$N" "$WEB" "$PROFILE_WEB"
  systemctl daemon-reload
  log 'Removed manager. Backups, certificates, dependencies, added firewall/SELinux rules and current live sysctl values intentionally retained.'
@@ -1704,6 +2173,7 @@ manager_self_change() (
  esac
  manager_file_check "$stage" || fail 'Candidate failed manager header, size or Bash syntax validation; installed manager unchanged.'
  newver=$(manager_file_version "$stage")
+ if [[ $action == self-rollback && ( -s $N/web-api.key || $(systemctl is-active "$WEBJOB" 2>/dev/null || true) == active ) ]]; then fail 'Close the dynamic panel and wait for web actions before rollback.'; fi
  if [[ $action == self-rollback && -s $S ]] && python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("warp") else 1)' "$S"; then
   [[ $(printf '%s\n' 2.0.17 "$newver" | sort -V | tail -n 1) == "$newver" ]] || fail 'Cannot roll back to manager without WARP support.'
  fi
@@ -1753,7 +2223,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.17 ===
+=== sing-box Manager v2.0.18 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
