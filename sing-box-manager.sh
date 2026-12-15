@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box Manager 2.0.19 — native deployment, dedicated VPS, systemd.
+# sing-box Manager 2.0.20 — native deployment, dedicated VPS, systemd.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -10,7 +10,7 @@ WEB=/var/www/sing-box-manager
 BACK=/var/backups/sing-box-manager
 SELF=/usr/local/sbin/sing-box-manager
 SELF_URL=https://raw.githubusercontent.com/memetea/sing-box-manager/main/sing-box-manager.sh
-MANAGER_VERSION=2.0.19
+MANAGER_VERSION=2.0.20
 C=$D/config.json
 S=$D/state.json
 UNIT=sing-box-manager-proxy.service
@@ -30,7 +30,7 @@ log(){ printf '\n==> %s\n' "$*" >&2; }
 warn(){ echo "WARNING: $*" >&2; }
 trap 'echo "ERROR at line $LINENO. Inspect journal and managed files; partial install may remain." >&2' ERR
 usage(){ cat <<'EOF'
-sing-box-manager v2.0.19
+sing-box-manager v2.0.20
   install [domain email] [version]    (fresh VPS only)
   status | start | stop | restart | logs
   client [info|outbounds|refresh]
@@ -1127,7 +1127,7 @@ PYWEB
  chmod 0700 "$BIN/web-api.py.new"; mv -f "$BIN/web-api.py.new" "$BIN/web-api.py"
  cat > "$WEB/dashboard.html.new" <<'HTMLWEB'
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>sing-box Manager · 管理面板</title><link rel="stylesheet" href="/dashboard.css"><script defer src="/dashboard.js"></script></head><body><main>
-<header><div><p class="eyebrow">SING-BOX MANAGER · v2.0.19</p><h1>管理面板</h1><p class="muted">临时会话 · HTTPS · 仅管理员</p></div><a href="/index.html">原版配置与节点二维码</a></header>
+<header><div><p class="eyebrow">SING-BOX MANAGER · v2.0.20</p><h1>管理面板</h1><p class="muted">临时会话 · HTTPS · 仅管理员</p></div><a href="/index.html">原版配置与节点二维码</a></header>
 <nav aria-label="管理模块"><button data-tab="overview" aria-pressed="true">概览</button><button data-tab="users">用户管理</button><button data-tab="profiles">订阅管理</button><button data-tab="traffic">流量统计</button><button data-tab="lines">线路 / CDN</button></nav>
 <div class="session"><span id="connection" role="status">正在读取服务器状态…</span><button id="reload" class="secondary">刷新</button><label><input type="checkbox" id="autorefresh" checked> 自动刷新（5 秒）</label></div>
 <div id="job" class="notice" hidden role="status"></div><div id="message" role="status" class="notice" hidden></div>
@@ -1138,11 +1138,14 @@ PYWEB
 HTMLWEB
  cat > "$WEB/dashboard.css.new" <<'CSSWEB'
 *{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172638;font:15px/1.6 system-ui,-apple-system,sans-serif}main{max-width:1160px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap;margin:6px 0 20px}h1{font-size:30px;margin:2px 0}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}p{margin:5px 0 12px}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.1em;color:#365e7e}.muted,small,footer{color:#5b6878}a{color:#165d85}nav,.session,.actions,.line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}nav{border-bottom:1px solid #cdd7e0;padding-bottom:12px;margin-bottom:12px}.session{margin-bottom:12px}.session span{flex:1}button{font:inherit;line-height:1.4;padding:7px 12px;border:1px solid #215775;border-radius:6px;background:#215775;color:white;cursor:pointer}button.secondary,nav button{background:white;color:#215775;border-color:#c6d3de}nav button[aria-pressed=true]{background:#215775;color:white;border-color:#215775}button.danger{background:#fff;color:#a32c2c;border-color:#dcb9b9}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #4aa0cb;outline-offset:2px}.card,.notice{background:white;border:1px solid #d8e0e8;border-radius:10px;padding:18px;margin-bottom:14px}.notice{padding:12px 16px;border-left:4px solid #66859d;white-space:pre-wrap;overflow-wrap:anywhere}.notice.error{border-left-color:#a32c2c}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}.metric{font-size:27px;font-weight:650;font-variant-numeric:tabular-nums}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid #e3e9ef}th{background:#f1f4f8;font-size:13px}.num{font-variant-numeric:tabular-nums;white-space:nowrap}td .actions{min-width:145px}input[type=text],select{font:inherit;padding:8px;border:1px solid #b9c7d3;border-radius:6px;min-width:130px;max-width:100%;background:white;color:#172638}.url{flex:1;min-width:180px;width:100%;font-family:monospace;font-size:12px}.line{margin:8px 0}.line strong{min-width:130px}meter{width:100%;height:16px;accent-color:#266d80}.trend td{padding:5px 10px}.trend{min-width:460px}.trend meter{min-width:110px}.good{color:#166645}.bad{color:#a32c2c}.tag{font-size:12px;border:1px solid #cbd5df;border-radius:4px;padding:1px 6px}footer{font-size:13px;margin-top:20px}dialog{max-width:min(400px,95%);border:1px solid #cad4dd;border-radius:12px;padding:22px}dialog::backdrop{background:#17263888}#qrimg{display:block;width:250px;max-width:100%;margin:auto}#qrname{overflow-wrap:anywhere}@media(max-width:650px){main{padding:14px}h1{font-size:25px}.card{padding:12px}.line strong{width:100%}.url{min-width:0}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{font-size:21px}}
+/* Daily traffic: local SVG, no external assets or inline styles. */
+.trend-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}.trend-heading h2{margin:0}.trend-toggle button[aria-pressed=true]{background:#215775;color:white;border-color:#215775}.trend-summary{font-size:14px;font-variant-numeric:tabular-nums;margin:8px 0 12px}.trend-legend{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;margin:6px 0}.trend-swatch{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:6px;vertical-align:middle}.trend-up{fill:#3b82b0;background:#3b82b0}.trend-down{fill:#25867d;background:#25867d}.trend-chart{display:block;width:100%;min-width:420px;height:auto;font-family:system-ui,-apple-system,sans-serif}.trend-chart--30{min-width:900px}.trend-grid{stroke:#dce4ea;stroke-width:1}.trend-axis{fill:#536477;font-size:11px}.trend-target{fill:transparent;cursor:pointer}.trend-target:hover,.trend-day:focus .trend-target,.trend-day.selected .trend-target{fill:#215775;fill-opacity:.07;stroke:#9bb5c6;stroke-width:1}.trend-day:focus{outline:none}.trend-detail{background:#f1f4f8;border-radius:6px;padding:10px 12px;margin-top:8px;font-size:13px;font-variant-numeric:tabular-nums}.trend-table{min-width:420px}.trend-table td,.trend-table th{padding:7px 10px}.trend-table td:not(:first-child),.trend-table th:not(:first-child){text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.trend-table tfoot{background:#f1f4f8;font-weight:650}.trend-scroll:focus-visible{outline:2px solid #4aa0cb;outline-offset:2px}
 CSSWEB
  cat > "$WEB/dashboard.js.new" <<'JSWEB'
 'use strict';
 const $=id=>document.getElementById(id);
 let data=null, tab='overview', period='month', selected='', loading=false, posting=false, addDraft='', lastJob='';
+const trendModes={7:'chart',30:'chart'},trendSelected={},trendScroll={};
 const names={'client.json':'综合 TUN + Mixed','client-tun.json':'纯 TUN（SFM）','client-mixed.json':'纯 Mixed','shadowrocket.txt':'Shadowrocket'};
 const labels={'user.add':'新增用户','user.enable':'启用用户','user.disable':'禁用用户','user.password':'更换代理密码','profile.on':'开启订阅','profile.off':'暂停订阅','profile.rotate':'轮换 Token','profile.revoke':'撤销订阅','warp.enable':'启用 WARP','warp.disable':'禁用 WARP','warp.reset':'重注册 WARP','cdn.enable':'启用 CDN','cdn.disable':'禁用 CDN','cdn.test':'检测 CDN'};
 const gi=n=>`${(Number(n||0)/1073741824).toFixed(3)} GiB`;
@@ -1170,10 +1173,45 @@ function userView(root){let c=card('用户管理');if(!data.accounting)c.append(
 async function copy(input){try{await navigator.clipboard.writeText(input.value);msg('已复制订阅 URL，请妥善保管。')}catch{input.select();msg('请手动复制选中的 URL。')}}
 async function showQR(user,file){try{let j=await request('/api/qr?'+new URLSearchParams({user,file}));$('qrimg').src='data:image/png;base64,'+j.png;$('qrname').textContent=user+' · '+names[file];$('qr').showModal()}catch(e){msg(e.message,true)}}
 function profiles(root){let c=card('独立用户订阅');let select=el('select');data.users.forEach(u=>{let o=el('option',u.name);o.value=u.name;select.append(o)});if(!data.users.some(u=>u.name===selected))selected=data.users[0]?.name||'';select.value=selected;select.addEventListener('change',()=>{selected=select.value;render()});let u=data.users.find(u=>u.name===selected);c.append(append(el('div',undefined,'line'),el('strong','选择用户'),select));if(u){c.append(append(el('div',undefined,'actions'),act(u.profile?'profile.off':'profile.on',u.name,!data.accounting,u.profile),act('profile.rotate',u.name,!data.accounting,true),act('profile.revoke',u.name,!data.accounting,true)));c.append(el('p',u.enabled?(u.profile?'订阅已启用，地址只在临时面板开放期间可访问。':'订阅关闭。'):'用户已禁用，订阅不可访问。','muted'));c.append(el('p',u.warp==='enabled'&&u.enabled?'WARP 已加入该用户的 sing-box 与 Shadowrocket 订阅。':'WARP 未加入当前用户订阅。','muted'));Object.entries(u.urls).forEach(([file,url])=>{let input=el('input',undefined,'url');input.type='text';input.readOnly=true;input.value=url;input.setAttribute('aria-label',names[file]+' URL');let a=el('a','下载');a.href=url;a.download=file;a.rel='noreferrer';c.append(append(el('div',undefined,'line'),el('strong',names[file]),input,button('复制',()=>copy(input)),button('二维码',()=>showQR(u.name,file)),a))});}c.append(el('p','订阅 URL 等同于访问密码。轮换 Token 不会撤销已下载的代理凭证。','muted'));root.append(c);}
-function trend(root,days){let c=card(`最近 ${days} 天流量（UTC）`);if(!data.traffic.available){c.append(el('p','暂无可读流量数据库。'));root.append(c);return;}let rows=data.traffic.days.slice(-days),max=Math.max(1,...rows.map(r=>r.up+r.down));c.append(table(['日期','合计趋势','上传','下载','合计'],rows.map(r=>{let m=el('meter');m.max=max;m.value=r.up+r.down;m.setAttribute('aria-label',gi(r.up+r.down));return [r.day,m,gi(r.up),gi(r.down),gi(r.up+r.down)]}),'trend'));root.append(c);}
+function svgEl(tag,attrs={},value){const node=document.createElementNS('http://www.w3.org/2000/svg',tag);Object.entries(attrs).forEach(([k,v])=>node.setAttribute(k,String(v)));if(value!==undefined)node.textContent=value;return node;}
+function trendChart(rows,days){
+ const wrap=el('div',undefined,'scroll trend-scroll');wrap.dataset.trendDays=String(days);wrap.tabIndex=0;wrap.setAttribute('aria-label','每日流量柱状图，可横向滚动');
+ const w=days===30?1000:640,h=262,left=62,right=14,top=18,bottom=43,ph=h-top-bottom,pw=w-left-right,base=h-bottom,step=pw/Math.max(1,rows.length),bar=Math.min(34,step*.66),unit=1073741824;
+ const peak=Math.max(0,...rows.map(r=>Number(r.up)+Number(r.down)))/unit;
+ // 1/2/5 scale, four-ish intervals; keep zero data readable.
+ const raw=peak>0?peak/4:0.25,pow=10**Math.floor(Math.log10(raw)),factor=raw/pow,tick=(factor<=1?1:factor<=2?2:factor<=5?5:10)*pow,max=Math.max(tick,Math.ceil(peak/tick)*tick),count=Math.round(max/tick);
+ const svg=svgEl('svg',{viewBox:`0 0 ${w} ${h}`,class:`trend-chart trend-chart--${days}`,role:'group','aria-label':`最近 ${days} 天上传及下载堆叠柱状图（UTC）`});
+ svg.append(svgEl('text',{x:left-10,y:11,'text-anchor':'end',class:'trend-axis'},'GiB'));
+ for(let i=0;i<=count;i++){let y=base-ph*i/count,v=i*tick;svg.append(svgEl('line',{x1:left,y1:y,x2:w-right,y2:y,class:'trend-grid'}),svgEl('text',{x:left-8,y:y+4,'text-anchor':'end',class:'trend-axis'},Number(v.toPrecision(3)).toString()));}
+ const detail=el('p',undefined,'trend-detail');detail.setAttribute('aria-live','polite');
+ const label=r=>`${r.day} UTC · 上传 ${gi(r.up)} · 下载 ${gi(r.down)} · 合计 ${gi(Number(r.up)+Number(r.down))}`;
+ const select=(r)=>{trendSelected[days]=r.day;detail.textContent=label(r);svg.querySelectorAll('.trend-day').forEach(g=>g.classList.toggle('selected',g.dataset.day===r.day));};
+ rows.forEach((r,i)=>{const x=left+step*(i+.5),up=Number(r.up)/unit/max*ph,down=Number(r.down)/unit/max*ph;
+  const g=svgEl('g',{class:'trend-day',tabindex:0,role:'button','aria-label':label(r),'data-day':r.day,'data-trend-key':`day-${days}-${r.day}`});
+  g.append(svgEl('title',{},label(r)),svgEl('rect',{x:x-bar/2,y:base-down,width:bar,height:down,class:'trend-down'}),svgEl('rect',{x:x-bar/2,y:base-down-up,width:bar,height:up,class:'trend-up'}),svgEl('rect',{x:x-step/2+1,y:top,width:Math.max(1,step-2),height:ph,class:'trend-target'}));
+  g.addEventListener('mouseenter',()=>select(r));g.addEventListener('focus',()=>select(r));g.addEventListener('click',()=>select(r));g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();select(r);}});svg.append(g);
+  if(days===7||i%3===0||i===rows.length-1&&i%3!==1)svg.append(svgEl('text',{x,y:base+17,'text-anchor':'middle',class:'trend-axis'},r.day.slice(5)));
+ });
+ wrap.append(svg);const chosen=rows.find(r=>r.day===trendSelected[days])||rows[rows.length-1];if(chosen)select(chosen);else detail.textContent='暂无每日流量记录。';
+ const legend=el('div',undefined,'trend-legend');for(const [name,cls] of [['上传','trend-up'],['下载','trend-down']])legend.append(append(el('span'),el('span',undefined,`trend-swatch ${cls}`),document.createTextNode(name)));
+ return append(el('div'),legend,wrap,detail);
+}
+function trend(root,days){
+ const c=el('div',undefined,'card'),heading=append(el('div',undefined,'trend-heading'),el('h2',`最近 ${days} 天流量（UTC）`));c.append(heading);
+ if(!data.traffic.available){c.append(el('p','暂无可读流量数据库。'));root.append(c);return;}
+ const rows=data.traffic.days.slice(-days),controls=el('div',undefined,'actions trend-toggle');controls.setAttribute('role','group');controls.setAttribute('aria-label','流量显示方式');
+ for(const [value,name] of [['chart','柱状图'],['table','表格']]){const b=button(name,()=>{trendModes[days]=value;render()},'secondary');b.setAttribute('aria-pressed',String(trendModes[days]===value));b.dataset.trendKey=`mode-${days}-${value}`;controls.append(b);}heading.append(controls);
+ const [up,down]=rows.reduce((a,r)=>[a[0]+Number(r.up),a[1]+Number(r.down)],[0,0]);c.append(el('p',`期间合计 ${gi(up+down)} · 上传 ${gi(up)} · 下载 ${gi(down)}`,'trend-summary'));
+ if(trendModes[days]==='table'){
+  const t=table(['日期（UTC）','上传','下载','合计'],rows.map(r=>[r.day,gi(r.up),gi(r.down),gi(Number(r.up)+Number(r.down))]),'trend-table');
+  const foot=el('tfoot'),tr=el('tr');['合计',gi(up),gi(down),gi(up+down)].forEach(v=>tr.append(el('td',v)));foot.append(tr);t.querySelector('table').append(foot);c.append(t);
+ }else c.append(trendChart(rows,days));
+ c.append(el('p','包含 UTC 今日（尚未结束）；无记录日期按 0 展示，不代表采集服务一直在线。','muted'));root.append(c);
+ const scroller=c.querySelector('.trend-scroll');if(scroller)scroller.scrollLeft=trendScroll[days]||0;
+}
 function trafficView(root){let c=card('流量统计');let controls=el('div',undefined,'actions');Object.entries({today:'今日',month:'本月',total:'累计'}).forEach(([v,l])=>controls.append(button(l,()=>{period=v;render()},v===period?'primary':'secondary')));c.append(controls);if(!data.traffic.available){c.append(el('p',data.traffic.error||'暂无流量数据。请检查采集服务。'));root.append(c);return;}let rows=data.traffic.rows, totals=new Map(data.users.map(u=>[u.name,[0,0]]));for(let r of rows){let v=totals.get(r.user)||[0,0];totals.set(r.user,[v[0]+r[period][0],v[1]+r[period][1]])}let s=sum(rows,period);c.append(el('h3',`合计 ${gi(s[0]+s[1])}`));c.append(table(['用户','上传','下载','合计'],[...totals.entries()].map(([n,[u,d]])=>[n,gi(u),gi(d),gi(u+d)])));c.append(el('h3','按用户 / 协议'));c.append(table(['用户','协议','上传','下载','合计'],rows.map(r=>[r.user,r.protocol,gi(r[period][0]),gi(r[period][1]),gi(r[period][0]+r[period][1])])));let m=data.traffic.meta;c.append(el('p',`采集状态：${m.status||'未知'}；最后事件 UTC：${m.last_event_utc||'暂无'}；断线次数：${m.disconnects||'0'}。`,'muted'));if(m.warning)c.append(el('p',m.warning,'bad'));c.append(el('p','按代理业务字节统计，可能因断线或重启漏记；不等于 VPS 计费流量。不包含 WARP 直连。','muted'));root.append(c);trend(root,30);}
 function lines(root){let c=card('代理线路');c.append(table(['协议','端口','状态'],data.protocols.map(p=>[p.name,p.port,data.proxy==='active'?'已配置 / 服务运行中':'已配置 / 服务未确认运行'])));c.append(el('p','WARP 为客户端独立出口，按用户启用。','muted'));root.append(c);let d=card('Cloudflare CDN');if(data.cdn){let x=data.cdn;d.append(el('p',`${x.domain}:${x.port} · ${x.enabled?'已启用':'已禁用'} · ${x.cert_mode}`),el('p',`证书到期：${x.expires||'无法读取'}`),append(el('div',undefined,'actions'),act(x.enabled?'cdn.disable':'cdn.enable','',false,x.enabled),act('cdn.test','',!x.enabled)));}else d.append(el('p','未配置 CDN。请在 SSH 运行 sing-box-manager cdn setup。'));d.append(el('p','证书申请、续期、DNS 设置和防火墙仍通过 SSH 管理；页面不会接收 Cloudflare API Token。','muted'));root.append(d);}
-function render(){if(!data)return;let root=$('content');let focused=document.activeElement;if(focused?.tagName==='INPUT'&&root.contains(focused)&&!posting)return;root.replaceChildren();({overview,users:userView,profiles,traffic:trafficView,lines}[tab])(root);}
+function render(){if(!data)return;let root=$('content');let focused=document.activeElement;if(focused?.tagName==='INPUT'&&root.contains(focused)&&!posting)return;const key=root.contains(focused)?focused?.dataset?.trendKey:null;root.querySelectorAll('.trend-scroll').forEach(x=>{trendScroll[x.dataset.trendDays]=x.scrollLeft});root.replaceChildren();({overview,users:userView,profiles,traffic:trafficView,lines}[tab])(root);if(key){const next=[...root.querySelectorAll('[data-trend-key]')].find(x=>x.dataset.trendKey===key);if(next)next.focus({preventScroll:true});}}
 document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',()=>{tab=b.dataset.tab;document.querySelectorAll('nav button').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));render()}));$('reload').addEventListener('click',refresh);$('qrclose').addEventListener('click',()=>$('qr').close());$('qr').addEventListener('close',()=>{$('qrimg').removeAttribute('src')});refresh();setInterval(()=>{if($('autorefresh').checked&&!posting&&!document.hidden)refresh()},5000);
 JSWEB
  local f
@@ -2239,7 +2277,7 @@ manager_self_change() (
 )
 menu(){
  cat <<'EOF'
-=== sing-box Manager v2.0.19 ===
+=== sing-box Manager v2.0.20 ===
  1 Install                 2 Status
  3 Start                   4 Stop
  5 Restart                 6 Live logs
